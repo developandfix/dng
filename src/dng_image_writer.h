@@ -109,7 +109,7 @@ class tiff_tag: private dng_uncopyable
 		
 		uint32 Size () const
 			{
-			return TagTypeSize (Type ()) * Count ();
+			return SafeUint32Mult (TagTypeSize (Type ()), Count ());
 			}
 	
 		virtual void SetBigTIFF (bool /* isBigTIFF */)
@@ -445,11 +445,24 @@ class tag_big_uints: public tiff_tag
 			,	fAlways32 (always32)
 			
 			{
+
+			// CR-4208475 U-L14: Start from zero, so an entry that is never
+			// Set cannot write stale heap contents into the file.
+
+			uint64 *buffer = fData.Buffer_uint64 ();
+
+			for (uint32 index = 0; index < count; index++)
+				{
+				buffer [index] = 0;
+				}
+
 			}
 
 		void Set (uint32 index,
 				  uint64 value)
 			{
+			DNG_REQUIRE (index < Count (),
+						 "tag_big_uints::Set index out of range");
 			fData.Buffer_uint64 () [index] = value;
 			}
 	
@@ -639,6 +652,16 @@ class tag_cfa_pattern: public tiff_tag
 		uint32 fCols;
 		
 		const uint8 *fPattern;
+
+		// CR-4208475 U-L3: Put reads the pattern with a fixed kMaxCFAPattern
+		// stride, so the constructor clamps both dimensions, keeping the tag
+		// count and the written layout consistent. The clamped product is
+		// at most 64, so it cannot overflow.
+
+		static uint32 ClampDim (uint32 dim)
+			{
+			return Min_uint32 (dim, kMaxCFAPattern);
+			}
 	
 	public:
 	
@@ -647,10 +670,11 @@ class tag_cfa_pattern: public tiff_tag
 						 uint32 cols,
 						 const uint8 *pattern)
 					   
-			:	tiff_tag (code, ttUndefined, 4 + rows * cols)
+			:	tiff_tag (code, ttUndefined,
+						 4 + ClampDim (rows) * ClampDim (cols))
 			
-			,	fRows	 (rows	 )
-			,	fCols	 (cols	 )
+			,	fRows	 (ClampDim (rows))
+			,	fCols	 (ClampDim (cols))
 			,	fPattern (pattern)
 			
 			{
@@ -838,6 +862,14 @@ class dng_basic_tag_set: private dng_uncopyable
 							   uint64 count)
 			{
 			fTileByteCounts.Set (index, count);
+			}
+
+		// CR-4208475 U-L14: Number of entries in the tile (or strip) offset
+		// and byte count tags; image data writers must fill all of them.
+
+		uint32 TileCount () const
+			{
+			return fTileOffsets.Count ();
 			}
 			
 		bool WritingStrips () const
@@ -1326,7 +1358,10 @@ class dng_image_writer
 						bool hasTransparency = false,
 						bool allowBigTIFF = true,
 						const dng_image *gainMapImage = nullptr,
-						bool useHalfFloat = false);
+						const const_dng_memory_block_sptr gainMapMetadataBlock = nullptr,
+						bool useHalfFloat = false,
+						const void *gainMapAltProfileData = nullptr,
+						const uint32 gainMapAltProfileSize = 0);
 								
 		/// Write a dng_image to a dng_stream in TIFF format.
 		/// \param host Host interface used for progress updates, abort testing, buffer allocation, etc.
@@ -1360,7 +1395,10 @@ class dng_image_writer
 										   bool hasTransparency = false,
 										   bool allowBigTIFF = true,
 										   const dng_image *gainMapImage = nullptr,
-										   bool useHalfFloat = false);
+										   const const_dng_memory_block_sptr gainMapMetadataBlock = nullptr,
+										   bool useHalfFloat = false,
+										   const void *gainMapAltProfileData = nullptr,
+										   const uint32 gainMapAltProfileSize = 0);
 								
 		/// Write a dng_image to a dng_stream in DNG format.
 		/// \param host Host interface used for progress updates, abort testing, buffer allocation, etc.
@@ -1380,7 +1418,10 @@ class dng_image_writer
 					   bool uncompressed = false,
 					   bool allowBigTIFF = true,
 					   const dng_image *gainMapImage = nullptr,
-					   const dng_lossy_compressed_image *gainMapLossyCompressed = nullptr);
+					   const dng_lossy_compressed_image *gainMapLossyCompressed = nullptr,
+					   const const_dng_memory_block_sptr gainMapMetadataBlock = nullptr,
+					   const void *gainMapAltProfileData = nullptr,
+					   const uint32 gainMapAltProfileSize = 0);
 							   
 		/// Write a dng_image to a dng_stream in DNG format.
 		/// \param host Host interface used for progress updates, abort testing, buffer allocation, etc.
@@ -1402,7 +1443,10 @@ class dng_image_writer
 										   bool uncompressed = false,
 										   bool allowBigTIFF = true,
 										   const dng_image *gainMapImage = nullptr,
-										   const dng_lossy_compressed_image *gainMapLossyCompressed = nullptr);
+										   const dng_lossy_compressed_image *gainMapLossyCompressed = nullptr,
+										   const const_dng_memory_block_sptr gainMapMetadataBlock = nullptr,
+										   const void *gainMapAltProfileData = nullptr,
+										   const uint32 gainMapAltProfileSize = 0);
 
 		/// Resolve metadata conflicts and apply metadata policies in keeping
 		/// with Metadata Working Group (MWG) guidelines.
@@ -1493,6 +1537,8 @@ class dng_write_tiles_task : public dng_area_task,
 		uint32 fTilesDown;
 		
 		uint32 fTilesAcross;
+
+		uint32 fTileCount;
 		
 		uint32 fCompressedSize;
 		
@@ -1510,7 +1556,7 @@ class dng_write_tiles_task : public dng_area_task,
 
 		const bool fNeedDigest;
 
-		mutable dng_md5_printer fOverallPrinter;
+		mutable dng_md5_direct_printer fOverallPrinter;
 		
 	public:
 	

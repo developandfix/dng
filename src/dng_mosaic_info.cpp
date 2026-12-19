@@ -19,6 +19,7 @@
 #include "dng_info.h"
 #include "dng_negative.h"
 #include "dng_pixel_buffer.h"
+#include "dng_safe_arithmetic.h"
 #include "dng_tag_types.h"
 #include "dng_tag_values.h"
 #include "dng_tile_iterator.h"
@@ -310,6 +311,20 @@ class dng_bilinear_pattern
 			else
 				return -d1 / (real32) (d2 - d1);
 			}
+
+		// CR-4208475 U-L18: Each kernel search in Calculate steps one sample
+		// at a time from delta 0, so it succeeds within one pattern period
+		// whenever the plane color occurs in the pattern, as
+		// InterpolateGeneric requires. Fail, rather than search forever, if
+		// it does not.
+
+		static void CheckSearch (int32 delta, uint32 period)
+			{
+			if (delta >= (int32) period || delta <= -(int32) period)
+				{
+				ThrowBadFormat ("CFA pattern lacks a plane color");
+				}
+			}
 			
 	public:
 	
@@ -543,8 +558,17 @@ void dng_bilinear_pattern::Calculate (const dng_mosaic_info &info,
 					else
 						{
 						
-						map [j] [k] = (info.fCFAPattern [((j >> 1) & ~1) + Min_uint32 (jj, 1)]
-														[((k >> 1) & ~1) + Min_uint32 (kk, 1)] == planeColor);
+						uint32 row = ((j >> 1) & ~1) + Min_uint32 (jj, 1);
+						uint32 col = ((k >> 1) & ~1) + Min_uint32 (kk, 1);
+
+						// CR-4211048: Odd staggered patterns can map beyond
+						// the declared rectangle. These are absent samples,
+						// regardless of the initialized storage's color code.
+
+						map [j] [k] =
+							row < (uint32) info.fCFAPatternSize.v &&
+							col < (uint32) info.fCFAPatternSize.h &&
+							info.fCFAPattern [row] [col] == planeColor;
 						
 						}
 						
@@ -767,11 +791,13 @@ void dng_bilinear_pattern::Calculate (const dng_mosaic_info &info,
 			while (!mapV [DeltaRow (patRow, dv1)])
 				{
 				dv1--;
+				CheckSearch (dv1, fPatRows);
 				}
 				
 			while (!mapV [DeltaRow (patRow, dv2)])
 				{
 				dv2++;
+				CheckSearch (dv2, fPatRows);
 				}
 				
 			real32 w1 = LinearWeight1 (dv1, dv2) * 0.5f;
@@ -786,11 +812,13 @@ void dng_bilinear_pattern::Calculate (const dng_mosaic_info &info,
 			while (!map [v1] [DeltaCol (patCol, dh1)])
 				{
 				dh1--;
+				CheckSearch (dh1, fPatCols);
 				}
 				
 			while (!map [v1] [DeltaCol (patCol, dh2)])
 				{
 				dh2++;
+				CheckSearch (dh2, fPatCols);
 				}
 				
 			kernel.Add (dng_point (dv1, dh1),
@@ -805,11 +833,13 @@ void dng_bilinear_pattern::Calculate (const dng_mosaic_info &info,
 			while (!map [v2] [DeltaCol (patCol, dh1)])
 				{
 				dh1--;
+				CheckSearch (dh1, fPatCols);
 				}
 				
 			while (!map [v2] [DeltaCol (patCol, dh2)])
 				{
 				dh2++;
+				CheckSearch (dh2, fPatCols);
 				}
 				
 			kernel.Add (dng_point (dv2, dh1),
@@ -824,11 +854,13 @@ void dng_bilinear_pattern::Calculate (const dng_mosaic_info &info,
 			while (!mapH [DeltaCol (patCol, dh1)])
 				{
 				dh1--;
+				CheckSearch (dh1, fPatCols);
 				}
 				
 			while (!mapH [DeltaCol (patCol, dh2)])
 				{
 				dh2++;
+				CheckSearch (dh2, fPatCols);
 				}
 				
 			w1 = LinearWeight1 (dh1, dh2) * 0.5f;
@@ -843,11 +875,13 @@ void dng_bilinear_pattern::Calculate (const dng_mosaic_info &info,
 			while (!map [DeltaRow (patRow, dv1)] [h1])
 				{
 				dv1--;
+				CheckSearch (dv1, fPatRows);
 				}
 				
 			while (!map [DeltaRow (patRow, dv2)] [h1])
 				{
 				dv2++;
+				CheckSearch (dv2, fPatRows);
 				}
 				
 			kernel.Add (dng_point (dv1, dh1),
@@ -862,11 +896,13 @@ void dng_bilinear_pattern::Calculate (const dng_mosaic_info &info,
 			while (!map [DeltaRow (patRow, dv1)] [h2])
 				{
 				dv1--;
+				CheckSearch (dv1, fPatRows);
 				}
 				
 			while (!map [DeltaRow (patRow, dv2)] [h2])
 				{
 				dv2++;
+				CheckSearch (dv2, fPatRows);
 				}
 				
 			kernel.Add (dng_point (dv1, dh2),
@@ -1150,6 +1186,9 @@ dng_fast_interpolator::dng_fast_interpolator (const dng_mosaic_info &info,
 	fMaxTileSize.v = Max_int32 (fMaxTileSize.v, fUnitCell.v);
 							  
 	// Find color map.
+
+	// CR-4208475 U-L18: Every sample must map to a plane; an unmapped entry
+	// was left uninitialized and indexed the per-plane accumulators.
 	
 		{
 		
@@ -1160,6 +1199,8 @@ dng_fast_interpolator::dng_fast_interpolator (const dng_mosaic_info &info,
 				{
 				
 				uint8 key = fInfo.fCFAPattern [r] [c];
+
+				bool found = false;
 				
 				for (uint32 index = 0; index < fInfo.fColorPlanes; index++)
 					{
@@ -1168,11 +1209,18 @@ dng_fast_interpolator::dng_fast_interpolator (const dng_mosaic_info &info,
 						{
 						
 						fFilterColor [r] [c] = index;
+
+						found = true;
 						
 						break;
 						
 						}
 						
+					}
+
+				if (!found)
+					{
+					ThrowBadFormat ("CFA pattern has a color with no plane");
 					}
 				
 				}
@@ -1520,18 +1568,109 @@ dng_point dng_mosaic_info::FullScale () const
 	return dng_point (1, 1);
 	
 	}
+
+/*****************************************************************************/
+
+void dng_mosaic_info::CheckPatternPlanes () const
+	{
+
+	if (fCFAPatternSize.v < 1 ||
+		fCFAPatternSize.v > (int32) kMaxCFAPattern ||
+		fCFAPatternSize.h < 1 ||
+		fCFAPatternSize.h > (int32) kMaxCFAPattern ||
+		fColorPlanes < 1 ||
+		fColorPlanes > kMaxColorPlanes)
+		{
+		ThrowBadFormat ("Invalid CFA pattern");
+		}
+
+	// Match each sample to the first plane of its color, as
+	// dng_ifd::IsValidCFA does, so a duplicate plane color also fails.
+
+	bool sampled [kMaxColorPlanes] = {};
+
+	for (int32 row = 0; row < fCFAPatternSize.v; row++)
+		{
+
+		for (int32 col = 0; col < fCFAPatternSize.h; col++)
+			{
+
+			uint32 plane = 0;
+
+			while (plane < fColorPlanes &&
+				   fCFAPlaneColor [plane] != fCFAPattern [row] [col])
+				{
+				plane++;
+				}
+
+			if (plane == fColorPlanes)
+				{
+				ThrowBadFormat ("CFA pattern has a color with no plane");
+				}
+
+			sampled [plane] = true;
+
+			}
+
+		}
+
+	for (uint32 plane = 0; plane < fColorPlanes; plane++)
+		{
+
+		if (!sampled [plane])
+			{
+			ThrowBadFormat ("CFA plane color is missing from the pattern");
+			}
+
+		}
+
+	}
 	
 /*****************************************************************************/
 
 bool dng_mosaic_info::IsSafeDownScale (const dng_point &downScale) const
 	{
-	
+
+	// CR-4209076 defense-in-depth: re-assert the CFA-pattern and color-plane
+	// invariants that this function relies on. These bounds are already
+	// enforced at parse time in this codebase:
+	//	 - fCFAPatternSize.v/.h is bounded to [1, kMaxCFAPattern] by
+	//	   dng_mosaic_info::Parse via DNG_REQUIRE, and by
+	//	   dng_ifd::IsValidCFA during IsValidDNG. The tcCFAPattern handler
+	//	   in dng_ifd::ParseTag adds a third bound when a CFAPattern tag
+	//	   is present.
+	//	 - fColorPlanes is pinned to [0, kMaxColorPlanes] by
+	//	   dng_shared::Parse via Pin_uint32 at every assignment site.
+	// Upstream / AOSP DNG SDK forks (which lack one or more of these
+	// upstream bounds) are vulnerable to a stack buffer overflow here
+	// because the compiler lowers the "contains [plane] = false" init
+	// loop below into a memset sized by fColorPlanes. With an unbounded
+	// fColorPlanes (or in some upstream variants an unbounded
+	// fCFAPatternSize feeding into a buffer indexed by phase), that
+	// memset walks past the fixed-size stack array.
+	// This guard fails closed locally so the function cannot be reached
+	// with out-of-range state even if a future regression bypasses one
+	// of the upstream checks. The bounds enforced here are strictly
+	// weaker than the existing parse-time bounds, so no valid file is
+	// affected.
+
+	if (fCFAPatternSize.v < 1 ||
+		fCFAPatternSize.v > (int32) kMaxCFAPattern ||
+		fCFAPatternSize.h < 1 ||
+		fCFAPatternSize.h > (int32) kMaxCFAPattern ||
+		fColorPlanes > kMaxColorPlanes)
+		{
+
+		return false;
+
+		}
+
 	if (downScale.v >= fCFAPatternSize.v &&
 		downScale.h >= fCFAPatternSize.h)
 		{
-		
+
 		return true;
-		
+
 		}
 		
 	dng_point test;
@@ -1604,9 +1743,26 @@ bool dng_mosaic_info::IsSafeDownScale (const dng_point &downScale) const
 	
 /*****************************************************************************/
 
+static bool IsValidDownScaleFactor (const dng_point &downScale)
+	{
+
+	const int32 kMaxDownScale = 64;
+
+	return downScale.h >= 1 &&
+		   downScale.h <= kMaxDownScale &&
+		   downScale.v >= 1 &&
+		   downScale.v <= kMaxDownScale;
+
+	}
+
+/*****************************************************************************/
+
 uint32 dng_mosaic_info::SizeForDownScale (const dng_point &downScale) const
 	{
-	
+
+	DNG_REQUIRE (IsValidDownScaleFactor (downScale),
+				 "Invalid mosaic downscale");
+
 	uint32 sizeV = Max_uint32 (1, (fCroppedSize.v + (downScale.v >> 1)) / downScale.v);
 	uint32 sizeH = Max_uint32 (1, (fCroppedSize.h + (downScale.h >> 1)) / downScale.h);
 	
@@ -1619,11 +1775,8 @@ uint32 dng_mosaic_info::SizeForDownScale (const dng_point &downScale) const
 bool dng_mosaic_info::ValidSizeDownScale (const dng_point &downScale,
 										  uint32 minSize) const
 	{
-	
-	const int32 kMaxDownScale = 64;
-	
-	if (downScale.h > kMaxDownScale ||
-		downScale.v > kMaxDownScale)
+
+	if (!IsValidDownScaleFactor (downScale))
 		{
 		
 		return false;
@@ -1645,6 +1798,11 @@ dng_point dng_mosaic_info::DownScale (uint32 minSize,
 	
 	if (prefSize && IsColorFilterArray ())
 		{
+
+		// CR-4208475 U-L18: The searches below end only once IsSafeDownScale
+		// accepts a scale, which it never does for an out-of-range pattern.
+
+		CheckPatternPlanes ();
 		
 		// Adjust sizes for crop factor.
 		
@@ -1760,7 +1918,14 @@ dng_point dng_mosaic_info::DownScale (uint32 minSize,
 
 dng_point dng_mosaic_info::DstSize (const dng_point &downScale) const
 	{
-	
+
+	// CR-4208475 S-L12: reject unsupported factors before any division.
+
+	if (!IsValidDownScaleFactor (downScale))
+		{
+		return dng_point (0, 0);
+		}
+
 	if (downScale == dng_point (1, 1))
 		{
 	
@@ -1769,16 +1934,6 @@ dng_point dng_mosaic_info::DstSize (const dng_point &downScale) const
 		return dng_point (fSrcSize.v * scale.v,
 						  fSrcSize.h * scale.h);
 						  
-		}
-		
-	const int32 kMaxDownScale = 64;
-	
-	if (downScale.h > kMaxDownScale ||
-		downScale.v > kMaxDownScale)
-		{
-		
-		return dng_point (0, 0);
-		
 		}
 		
 	dng_point size;
@@ -1798,11 +1953,36 @@ void dng_mosaic_info::InterpolateGeneric (dng_host &host,
 										  dng_image &dstImage,
 										  uint32 srcPlane) const
 	{
-	
+
+	// CR-4208475 R-L2: Fail closed on out-of-range CFA/plane geometry before
+	// constructing the bilinear interpolator, which indexes fixed stack arrays
+	// sized to kMaxCFAPattern / kMaxColorPlanes. This mirrors the guards
+	// already present in InterpolateFast and IsSafeDownScale. fCFAPatternSize
+	// is pinned to [1, kMaxCFAPattern] and fColorPlanes to [0, kMaxColorPlanes]
+	// by dng_mosaic_info::Parse / dng_shared::Parse, so no valid file is
+	// affected; this only protects against an upstream/fork regression that
+	// bypasses one of those parse-time bounds.
+
+	if (fCFAPatternSize.v < 1 ||
+		fCFAPatternSize.v > (int32) kMaxCFAPattern ||
+		fCFAPatternSize.h < 1 ||
+		fCFAPatternSize.h > (int32) kMaxCFAPattern ||
+		fColorPlanes > kMaxColorPlanes)
+		{
+
+		ThrowProgramError ("Invalid CFA pattern for generic interpolation");
+
+		}
+
+	// CR-4208475 U-L18: Each plane's kernels search the pattern for that
+	// plane's color.
+
+	CheckPatternPlanes ();
+
 	// Find destination to source bit shifts.
-	
+
 	dng_point scale = FullScale ();
-	
+
 	uint32 srcShiftV = scale.v - 1;
 	uint32 srcShiftH = scale.h - 1;
 	
@@ -1821,8 +2001,10 @@ void dng_mosaic_info::InterpolateGeneric (dng_host &host,
 	srcTileSize.v >>= srcShiftV;
 	srcTileSize.h >>= srcShiftH;
 	
-	srcTileSize.v += fCFAPatternSize.v * 2;
-	srcTileSize.h += fCFAPatternSize.h * 2;
+	srcTileSize.v = SafeInt32Add
+		(srcTileSize.v, SafeInt32Mult (fCFAPatternSize.v, 2));
+	srcTileSize.h = SafeInt32Add
+		(srcTileSize.h, SafeInt32Mult (fCFAPatternSize.h, 2));
 	
 	// Allocate source buffer.
 	
@@ -1896,11 +2078,14 @@ void dng_mosaic_info::InterpolateGeneric (dng_host &host,
 			srcTile.l >>= srcShiftH;
 			srcTile.r >>= srcShiftH;
 			
-			srcTile.t -= fCFAPatternSize.v;
-			srcTile.b += fCFAPatternSize.v;
+			// CR-4208475 Q-L3: CFA padding applies to caller-controlled
+			// translated bounds, so preserve coordinate headroom explicitly.
+
+			srcTile.t = SafeInt32Sub (srcTile.t, fCFAPatternSize.v);
+			srcTile.b = SafeInt32Add (srcTile.b, fCFAPatternSize.v);
 			
-			srcTile.l -= fCFAPatternSize.h;
-			srcTile.r += fCFAPatternSize.h;
+			srcTile.l = SafeInt32Sub (srcTile.l, fCFAPatternSize.h);
+			srcTile.r = SafeInt32Add (srcTile.r, fCFAPatternSize.h);
 			
 			srcBuffer.fArea = srcTile;
 			dstBuffer.fArea = dstTile;
@@ -1936,9 +2121,53 @@ void dng_mosaic_info::InterpolateFast (dng_host &host,
 									   const dng_point &downScale,
 									   uint32 srcPlane) const
 	{
-	
+
+	DNG_REQUIRE (IsValidDownScaleFactor (downScale),
+				 "Invalid mosaic downscale");
+
+	// CR-4209077 defense-in-depth: re-assert the CFA-pattern and
+	// color-plane invariants before constructing the stack-resident
+	// dng_fast_interpolator. These bounds are already enforced at
+	// parse time in this codebase:
+	//	 - fCFAPatternSize.v/.h is bounded to [1, kMaxCFAPattern] by
+	//	   dng_mosaic_info::Parse via DNG_REQUIRE, and by
+	//	   dng_ifd::IsValidCFA during IsValidDNG.
+	//	 - fColorPlanes is pinned to [0, kMaxColorPlanes] by
+	//	   dng_shared::Parse via Pin_uint32 at every assignment site.
+	// Upstream / AOSP DNG SDK forks (which lack one or more of these
+	// upstream bounds) are vulnerable to a stack buffer overflow
+	// inside dng_fast_interpolator's constructor and ProcessArea
+	// because they index the stack-resident fFilterColor [8][8]
+	// member and the kMaxColorPlanes-sized total/count arrays using
+	// fCFAPatternSize and fColorPlanes directly. With unbounded
+	// dimensions or planes, those indexed accesses (and the compiler-
+	// lowered memset of total/count) walk past the stack frame.
+	// This guard fails closed locally so the interpolator cannot be
+	// constructed with out-of-range state even if a future regression
+	// bypasses one of the upstream checks. The bounds enforced here
+	// are strictly weaker than the existing parse-time bounds, so no
+	// valid file is affected. ThrowProgramError matches the failure
+	// mode of dng_mosaic_info::Parse's DNG_REQUIRE for the same
+	// invariants.
+
+	if (fCFAPatternSize.v < 1 ||
+		fCFAPatternSize.v > (int32) kMaxCFAPattern ||
+		fCFAPatternSize.h < 1 ||
+		fCFAPatternSize.h > (int32) kMaxCFAPattern ||
+		fColorPlanes > kMaxColorPlanes)
+		{
+
+		ThrowProgramError ("Invalid CFA pattern for fast interpolation");
+
+		}
+
+	// CR-4208475 U-L18: The interpolator maps each sample to the index of
+	// its color plane.
+
+	CheckPatternPlanes ();
+
 	// Create fast interpolator task.
-	
+
 	dng_fast_interpolator interpolator (*this,
 										srcImage,
 										dstImage,
@@ -1966,7 +2195,10 @@ void dng_mosaic_info::Interpolate (dng_host &host,
 								   uint32 srcPlane,
 								   dng_matrix *scaleTransforms) const
 	{
-	
+
+	DNG_REQUIRE (IsValidDownScaleFactor (downScale),
+				 "Invalid mosaic downscale");
+
 	if (scaleTransforms && downScale != dng_point (1, 1))
 		{
 		

@@ -10,6 +10,7 @@
 
 #include "dng_exceptions.h"
 #include "dng_globals.h"
+#include "dng_memory.h"
 #include "dng_mutex.h"
 #include "dng_stream.h"
 #include "dng_string.h"
@@ -393,16 +394,35 @@ void dng_date_time_info::Decode_ISO_8601 (const char *s)
 						if (s [k] == '.')
 							{
 							
-							while (++k < len && s [k] >= '0' && s [k] <= '9')
+							// CR-4208475 U-M4: Find the whole digit run, then set
+							// the subseconds once. Appending one digit at a time
+							// copied the growing string for every digit, which is
+							// quadratic in a long run from untrusted metadata.
+
+							const uint32 first = k + 1;
+
+							uint32 last = first;
+
+							while (last < len && s [last] >= '0' && s [last] <= '9')
 								{
-								
-								char ss [2];
-								
-								ss [0] = s [k];
-								ss [1] = 0;
-								
-								fSubseconds.Append (ss);
-								
+								last++;
+								}
+
+							if (last > first)
+								{
+
+								const uint32 digitCount = last - first;
+
+								dng_memory_data digits (SafeUint32Add (digitCount, 1u));
+
+								char *buffer = digits.Buffer_char ();
+
+								memcpy (buffer, s + first, digitCount);
+
+								buffer [digitCount] = 0;
+
+								fSubseconds.Set (buffer);
+
 								}
 							
 							break;
@@ -427,24 +447,30 @@ void dng_date_time_info::Decode_ISO_8601 (const char *s)
 						
 					if (s [k] == '+' || s [k] == '-')
 						{
-						
+
 						int32 sign = (s [k] == '-' ? -1 : 1);
-						
+
 						unsigned tzhour = 0;
 						unsigned tzmin	= 0;
-						
+
+						// CR-4208475 N-L11: width-limit the timezone fields
+						// so an attacker-controlled XMP / EXIF string cannot
+						// supply UINT_MAX and wrap the unsigned arithmetic
+						// before downstream IsValid clamps it. Matches the
+						// %2u pattern in Decode_IPTC_Time.
+
 						if (sscanf (s + k + 1,
-									"%u:%u",
+									"%2u:%2u",
 									&tzhour,
 									&tzmin) > 0)
 							{
-							
+
 							fTimeZone.SetOffsetMinutes (sign * (tzhour * 60 + tzmin));
-															
+
 							}
-						
+
 						break;
-						
+
 						}
 					
 					}

@@ -21,6 +21,7 @@
 #include "dng_image_writer.h"
 #include "dng_iptc.h"
 #include "dng_negative.h"
+#include "dng_safe_arithmetic.h"
 #include "dng_string.h"
 #include "dng_string_list.h"
 #include "dng_utils.h"
@@ -1474,8 +1475,13 @@ void dng_xmp::Sync_uint32_array (const char *ns,
 	{
 	
 	dng_string_list list;
+
+	// CR-4208475 U-L3: The data array holds maxCount entries, so never read
+	// more than that, whatever count a host supplies.
+
+	const uint32 inputCount = Min_uint32 (count, maxCount);
 	
-	for (uint32 j = 0; j < count; j++)
+	for (uint32 j = 0; j < inputCount; j++)
 		{
 		
 		char s [32];
@@ -1578,15 +1584,27 @@ void dng_xmp::Set_real64 (const char *ns,
 	
 	if (trim)
 		{
-		
-		while (s [strlen (s) - 1] == '0')
+
+		// CR-4208475 S-M3: trim only fractional zeroes, preserving integral
+		// values such as "0" and "100".
+
+		char *decimalPoint = strchr (s, '.');
+
+		if (decimalPoint)
 			{
-			s [strlen (s) - 1] = 0;
-			}
-			
-		if (s [strlen (s) - 1] == '.')
-			{
-			s [strlen (s) - 1] = 0;
+
+			char *end = s + strlen (s);
+
+			while (end > decimalPoint + 1 && end [-1] == '0')
+				{
+				*--end = 0;
+				}
+
+			if (end [-1] == '.')
+				{
+				*--end = 0;
+				}
+
 			}
 			
 		}
@@ -3284,18 +3302,27 @@ void dng_xmp::SyncExif (dng_exif &exif,
 							
 			if (xmpList.Count () > 0)
 				{
-				
+
 				uint32 j;
-				
-				uint32 bufferSize = xmpList.Count () * 4 + 1;
-				
+
+				// CR-4208475 M-M1: Compute the assembled Artist buffer size
+				// with overflow-safe uint32 arithmetic. Each entry can add
+				// per-entry framing (quotes, separator) plus up to 2x its
+				// length when every character is doubled by escaping.
+
+				uint32 bufferSize = SafeUint32Add (
+					SafeUint32Mult (xmpList.Count (), 4u),
+					1u);
+
 				for (j = 0; j < xmpList.Count (); j++)
 					{
-					
-					bufferSize += xmpList [j].Length () * 2;
-					
+
+					bufferSize = SafeUint32Add (
+						bufferSize,
+						SafeUint32Mult (xmpList [j].Length (), 2u));
+
 					}
-					
+
 				dng_memory_data temp (bufferSize);
 				
 				char *t = temp.Buffer_char ();
@@ -3884,6 +3911,110 @@ void dng_xmp::SyncExif (dng_exif &exif,
 		
 		}
 	
+	// LensVignetteInfo:
+
+		{
+
+		dng_string s;
+
+		if (exif.HasLensVignetteInfo ())
+			{
+
+			char ss [32];
+
+			snprintf (ss,
+					  sizeof (ss),
+					  "%u",
+					  (unsigned) exif.fLensVignetteInfoCount);
+
+			s.Set (ss);
+
+			for (uint32 j = 0; j < exif.fLensVignetteInfoCount; j++)
+				{
+
+				snprintf (ss,
+						  sizeof (ss),
+						  " %d/%d",
+						  (int) exif.fLensVignetteInfo [j].n,
+						  (int) exif.fLensVignetteInfo [j].d);
+
+				s.Append (ss);
+
+				}
+
+			}
+
+		SyncString (XMP_NS_AUX,
+					"LensVignetteInfo",
+					s,
+					readOnly);
+
+		if (s.NotEmpty ())
+			{
+
+			uint32 count = 0;
+			int offset = 0;
+
+			if (sscanf (s.Get (),
+						"%u%n",
+						&count,
+						&offset) == 1)
+				{
+
+				if (count >= 2 &&
+					count <= dng_exif::kMaxLensVignetteInfo)
+					{
+
+					const char *p = s.Get () + offset;
+
+					bool valid = true;
+
+					dng_srational temp [dng_exif::kMaxLensVignetteInfo];
+
+					for (uint32 j = 0; j < count; j++)
+						{
+
+						int n = 0;
+						int d = 0;
+						int used = 0;
+
+						if (sscanf (p,
+									" %d/%d%n",
+									&n,
+									&d,
+									&used) != 2 ||
+							d == 0 ||
+							used <= 0)
+							{
+							valid = false;
+							break;
+							}
+
+						temp [j] = dng_srational (n, d);
+
+						p += used;
+
+						}
+
+					if (valid)
+						{
+						for (uint32 j = 0; j < count; j++)
+							{
+							exif.fLensVignetteInfo [j] = temp [j];
+							}
+
+						exif.fLensVignetteInfoCount = count;
+						}
+
+					}
+
+				}
+
+
+			}
+
+		}
+
 	// Flash Compensation:
 	
 	Sync_srational (XMP_NS_AUX,
@@ -5130,6 +5261,54 @@ void dng_xmp::DocOpsUpdateMetadata (const char *srcMIME)
 /*****************************************************************************/
 
 #endif	// qDNGXMPDocOps
+
+/*****************************************************************************/
+
+dng_string dng_xmp::GetProvenance () const
+	{
+
+	dng_string s;
+
+	if (GetString (XMP_NS_DC_TERMS, "provenance", s))
+		{
+
+		return s;
+
+		}
+
+	return dng_string ();
+
+	}
+
+/*****************************************************************************/
+
+void dng_xmp::SetProvenance (const char *s)
+	{
+
+	if (s && s [0])
+		{
+
+		dng_string ss;
+
+		ss.Set (s);
+
+		SetString (XMP_NS_DC_TERMS, "provenance", ss);
+
+		}
+
+	else
+		{
+
+		if (Exists (XMP_NS_DC_TERMS, "provenance"))
+			{
+
+			Remove (XMP_NS_DC_TERMS, "provenance");
+
+			}
+
+		}
+
+	}
 
 /*****************************************************************************/
 

@@ -21,6 +21,7 @@
 #include "dng_uncopyable.h"
 
 #include <atomic>
+#include <cinttypes>
 
 /*****************************************************************************/
 
@@ -157,9 +158,15 @@ void dng_compressed_image_tiles::EncodeTiles (dng_host &host,
 	
 	uint32 tilesAcross = ifd.TilesAcross ();
 	uint32 tilesDown   = ifd.TilesDown	 ();
-	
-	uint32 tileCount = tilesAcross * tilesDown;
-	
+
+	// CR-4208475 M-M3: Mirror the SafeUint32Mult preflight used in the
+	// dng_image_writer encode path (Phase L-M5). A pathological IFD with
+	// huge TilesAcross / TilesDown could otherwise wrap the uint32 tile
+	// count and under-size the fData vector before the worker pool writes
+	// per-tile buffers into it.
+
+	uint32 tileCount = SafeUint32Mult (tilesAcross, tilesDown);
+
 	fData.resize (tileCount);
 	
 	uint32 threadCount = Min_uint32 (tileCount,
@@ -182,7 +189,7 @@ void dng_compressed_image_tiles::EncodeTiles (dng_host &host,
 		
 		snprintf (message,
 				  sizeof (message),
-				  "JXL encode %u by %u pixels, distance = %.2f, effort = %d, size = %llu",
+				  "JXL encode %u by %u pixels, distance = %.2f, effort = %d, size = %" PRIu64,
 				  image.Width (),
 				  image.Height (),
 				  ifd.fJXLEncodeSettings->Distance (),
@@ -196,7 +203,7 @@ void dng_compressed_image_tiles::EncodeTiles (dng_host &host,
 		
 		snprintf (message,
 				  sizeof (message),
-				  "Lossy JPEG encode %u by %u pixels, quality = %d, size = %llu",
+				  "Lossy JPEG encode %u by %u pixels, quality = %d, size = %" PRIu64,
 				  image.Width (),
 				  image.Height (),
 				  ifd.fCompressionQuality,
@@ -209,7 +216,7 @@ void dng_compressed_image_tiles::EncodeTiles (dng_host &host,
 		
 		snprintf (message,
 				  sizeof (message),
-				  "Deflate encode %u by %u pixels, quality = %d, size = %llu",
+				  "Deflate encode %u by %u pixels, quality = %d, size = %" PRIu64,
 				  image.Width (),
 				  image.Height (),
 				  ifd.fCompressionQuality,
@@ -222,7 +229,7 @@ void dng_compressed_image_tiles::EncodeTiles (dng_host &host,
 		
 		snprintf (message,
 				  sizeof (message),
-				  "EncodeTiles %u by %u pixels, size = %llu",
+				  "EncodeTiles %u by %u pixels, size = %" PRIu64,
 				  image.Width (),
 				  image.Height (),
 				  NonHeaderSize ());
@@ -242,6 +249,12 @@ uint64 dng_compressed_image_tiles::NonHeaderSize () const
 	
 	for (size_t index = 0; index < fData.size (); index++)
 		{
+
+		// CR-4208475 U-L14: fData is public, so check each tile before
+		// use, as FindDigest and WriteData do.
+
+		DNG_REQUIRE (fData [index].get (),
+					 "Missing compressed tile data");
 		
 		size += RoundUp2 (fData [index]->LogicalSize ());
 		
@@ -257,7 +270,22 @@ void dng_compressed_image_tiles::WriteData (dng_stream &stream,
 											dng_basic_tag_set &basic) const
 	{
 
-	uint32 tileCount = (uint32) fData.size ();
+	// CR-4208475 U-L14: The destination offset and byte count tags were
+	// sized from the IFD, so the tile storage must match them exactly, with
+	// every tile present, before anything is written. A shorter list would
+	// leave entries unset; a longer one would be narrowed or rejected only
+	// after part of the data was written.
+
+	const uint32 tileCount = basic.TileCount ();
+
+	DNG_REQUIRE (fData.size () == (size_t) tileCount,
+				 "Compressed tile count mismatch");
+
+	for (const auto &tile : fData)
+		{
+		DNG_REQUIRE (tile.get (),
+					 "Missing compressed tile data");
+		}
 					
 	for (uint32 tileIndex = 0; tileIndex < tileCount; tileIndex++)
 		{
@@ -303,13 +331,20 @@ void dng_lossy_compressed_image::EncodeTiles (dng_host &host,
 											 image,
 											 ifd);
 											 
-	fImageSize.h = ifd.fImageWidth;
-	fImageSize.v = ifd.fImageLength;
-	
-	fTileSize.h = ifd.fTileWidth;
-	fTileSize.v = ifd.fTileLength;
-	
+	// CR-4208475 R-L6: Narrow the geometry with checked conversions, and
+	// clip strip height to the image length, as at the read side.
+
 	fUsesStrips = !ifd.fUsesTiles;
+
+	const uint32 tileLength = fUsesStrips ? Min_uint32 (ifd.fTileLength,
+														ifd.fImageLength)
+										  : ifd.fTileLength;
+											 
+	fImageSize.h = ConvertUint32ToInt32 (ifd.fImageWidth);
+	fImageSize.v = ConvertUint32ToInt32 (ifd.fImageLength);
+	
+	fTileSize.h = ConvertUint32ToInt32 (ifd.fTileWidth);
+	fTileSize.v = ConvertUint32ToInt32 (tileLength);
 	
 	fCompressionCode = ifd.fCompression;
 	
@@ -334,6 +369,21 @@ dng_fingerprint dng_lossy_compressed_image::FindDigest (dng_host &host) const
 	
 	const uint32 tileCount = TileCount ();
 
+	// CR-4208475 S-L9: public geometry and tile storage must agree before
+	// dispatch narrows the count or workers dereference entries.
+
+	DNG_REQUIRE (tileCount == fData.size (),
+				 "Compressed tile count mismatch");
+
+	DNG_REQUIRE (tileCount <= 0x7FFFFFFFu,
+				 "Too many compressed tiles");
+
+	for (const auto &tile : fData)
+		{
+		DNG_REQUIRE (tile.get (),
+					 "Missing compressed tile data");
+		}
+
 	std::vector<dng_fingerprint> digests (tileCount);
 	
 	// Compute digest of each compressed tile.
@@ -349,10 +399,10 @@ dng_fingerprint dng_lossy_compressed_image::FindDigest (dng_host &host) const
 		 for (int32 i = ra.fBegin; i < ra.fEnd; i++)
 			 {
 				 
-			 dng_md5_printer printer;
+			 dng_md5_direct_printer printer;
 				
-			 printer.Process (fData [i]->Buffer	     (),
-							  fData [i]->LogicalSize ());
+			 printer.ProcessPtr (fData [i]->Buffer		(),
+								 fData [i]->LogicalSize ());
 								 
 			 digests [i] = printer.Result ();
 				 
@@ -368,11 +418,10 @@ dng_fingerprint dng_lossy_compressed_image::FindDigest (dng_host &host) const
 	
 		{
 		
-		dng_md5_printer printer;
+		dng_md5_direct_printer printer;
 		
 		for (const auto &digest : digests)
-			printer.Process (digest.data,
-							 uint32 (sizeof (digest.data)));
+			printer.Process (digest);
 			
 		return printer.Result ();
 		
@@ -485,10 +534,10 @@ void dng_jpeg_image::DoFindDigest (dng_host & /* host */,
 	if (fJPEGTables.Get ())
 		{
 		
-		dng_md5_printer printer;
+		dng_md5_direct_printer printer;
 		
-		printer.Process (fJPEGTables->Buffer	  (),
-						 fJPEGTables->LogicalSize ());
+		printer.ProcessPtr (fJPEGTables->Buffer		 (),
+							fJPEGTables->LogicalSize ());
 						 
 		digests.push_back (printer.Result ());
 		
