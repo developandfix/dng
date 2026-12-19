@@ -34,6 +34,7 @@
 #include "dng_mosaic_info.h"
 #include "dng_preview.h"
 #include "dng_read_image.h"
+#include "dng_ref_counted_block.h"
 #include "dng_resample.h"
 #include "dng_safe_arithmetic.h"
 #include "dng_sdk_limits.h"
@@ -47,19 +48,803 @@
 #include "dng_xmp.h"
 #endif
 
+#include <algorithm>
+#include <cstring>
+#include <vector>
+
+/*****************************************************************************/
+
+static const uint32 kMaxEmbeddedMakerNoteBlockSize	= 128u * 1024u * 1024u;
+static const uint32 kMaxEmbeddedIPTCBlockSize		= 128u * 1024u * 1024u;
+static const uint32 kMaxEmbeddedXMPBlockSize		= 128u * 1024u * 1024u;
+static const uint32 kTrimmedEmbeddedXMPPaddingSize	= 4096u;
+
+// CR-4209376: Bound the decoded, deduplicated table data independently from
+// the ordinary XMP packet content.
+
+static const uint32 kMaxEmbeddedXMPBigTableDataSize	= 512u * 1024u * 1024u;
+
+/*****************************************************************************/
+
+static bool IsXMPPacketWhitespace (uint8 ch)
+	{
+
+	return ch == ' '  ||
+		   ch == '\t' ||
+		   ch == '\n' ||
+		   ch == '\r';
+
+	}
+
+/*****************************************************************************/
+
+static bool FindPatternInStream (dng_stream &stream,
+								 uint64 offset,
+								 uint64 count,
+								 const char *pattern,
+								 uint32 patternSize,
+								 uint64 &patternOffset)
+	{
+
+	DNG_REQUIRE (patternSize > 0, "Expected pattern");
+
+	// CR-4208475 U-M3: Callers usually expect a nearby match, so read a
+	// small first chunk and grow it geometrically. Each call's cost is then
+	// proportional to the distance scanned, rather than always reading 64
+	// KiB, which kept per-candidate searches expensive.
+
+	const uint32 kMinBufferSize = 256u;
+	const uint32 kBufferSize	= 64u * 1024u;
+
+	dng_memory_data buffer (kBufferSize + patternSize);
+
+	uint8 *data = buffer.Buffer_uint8 ();
+
+	uint32 carryCount = 0;
+
+	uint32 chunkSize = kMinBufferSize;
+
+	uint64 position = offset;
+	uint64 remaining = count;
+
+	while (remaining)
+		{
+
+		dng_abort_sniffer::SniffForAbort (stream.Sniffer ());
+
+		uint32 readCount = (uint32) Min_uint64 (remaining, chunkSize);
+
+		chunkSize = Min_uint32 (chunkSize * 2u, kBufferSize);
+
+		stream.SetReadPosition (position);
+
+		stream.Get (data + carryCount, readCount);
+
+		uint32 searchCount = carryCount + readCount;
+
+		for (uint32 j = 0; j + patternSize <= searchCount; j++)
+			{
+
+			if (!memcmp (data + j, pattern, patternSize))
+				{
+
+				patternOffset = position - carryCount + j;
+
+				return true;
+
+				}
+
+			}
+
+		carryCount = Min_uint32 (patternSize - 1, searchCount);
+
+		if (carryCount)
+			{
+			memmove (data, data + searchCount - carryCount, carryCount);
+			}
+
+		position += readCount;
+		remaining -= readCount;
+
+		}
+
+	return false;
+
+	}
+
+/*****************************************************************************/
+
+static bool StreamRangeIsXMPPacketWhitespace (dng_stream &stream,
+											  uint64 offset,
+											  uint64 count)
+	{
+
+	const uint32 kBufferSize = 64u * 1024u;
+
+	dng_memory_data buffer (kBufferSize);
+
+	uint64 position = offset;
+	uint64 remaining = count;
+
+	while (remaining)
+		{
+
+		dng_abort_sniffer::SniffForAbort (stream.Sniffer ());
+
+		uint32 readCount = (uint32) Min_uint64 (remaining, kBufferSize);
+
+		stream.SetReadPosition (position);
+
+		stream.Get (buffer.Buffer (), readCount);
+
+		const uint8 *data = buffer.Buffer_uint8 ();
+
+		for (uint32 j = 0; j < readCount; j++)
+			{
+
+			if (!IsXMPPacketWhitespace (data [j]))
+				{
+				return false;
+				}
+
+			}
+
+		position += readCount;
+		remaining -= readCount;
+
+		}
+
+	return true;
+
+	}
+
+/*****************************************************************************/
+
+static bool StreamRangeMatches (dng_stream &stream,
+								uint64 offset,
+								const char *pattern,
+								uint32 patternSize)
+	{
+
+	dng_memory_data buffer (patternSize);
+
+	stream.SetReadPosition (offset);
+	stream.Get (buffer.Buffer (), patternSize);
+
+	return memcmp (buffer.Buffer (), pattern, patternSize) == 0;
+
+	}
+
+/*****************************************************************************/
+
+struct embedded_xmp_table_entry
+	{
+
+	dng_fingerprint fFingerprint;
+
+	uint64 fDataOffset = 0;
+	uint64 fDataBytes = 0;
+
+	uint64 fWrapperOffset = 0;
+	uint64 fWrapperBytes = 0;
+
+	};
+
+/*****************************************************************************/
+
+// CR-4208475 U-M3: One "</ns:Table_<32 chars>>" closing tag in a packet,
+// ordered by namespace, then its raw fingerprint characters, then offset.
+
+struct embedded_xmp_closer
+	{
+
+	uint32 fNamespace = 0;
+
+	char fHex [32] = {};
+
+	uint64 fOffset = 0;
+
+	bool operator< (const embedded_xmp_closer &other) const
+		{
+
+		if (fNamespace != other.fNamespace)
+			return fNamespace < other.fNamespace;
+
+		const int order = memcmp (fHex, other.fHex, sizeof (fHex));
+
+		if (order != 0)
+			return order < 0;
+
+		return fOffset < other.fOffset;
+
+		}
+
+	};
+
+/*****************************************************************************/
+
+static const char *kEmbeddedXMPTableNamespaces [] = { "crs:", "crss:", "crvc:" };
+
+static const uint32 kEmbeddedXMPTableNamespaceCount = 3;
+
+/*****************************************************************************/
+
+// CR-4208475 U-M3: Indexes every non-compact table closing tag in a packet
+// with one buffered pass, so each opener can find its first closer by a
+// lookup rather than rescanning the rest of the packet (which was quadratic
+// for openers without closers). This keeps the original matching rules:
+// the first exact closer after the data, wherever it is in the XML.
+// Returns false (skip compaction) for an implausible number of closers.
+
+static bool IndexEmbeddedXMPClosers (dng_stream &stream,
+									 uint64 packetOffset,
+									 uint64 packetEnd,
+									 std::vector<embedded_xmp_closer> &closers)
+	{
+
+	const size_t kMaxClosers = size_t (1) << 20;
+
+	// "</", the longest namespace prefix, "Table_", 32 characters, ">".
+
+	const uint32 kMaxCloserSize = 2 + 5 + 6 + 32 + 1;
+
+	const uint32 kBufferSize = 64u * 1024u;
+
+	dng_memory_data buffer (kBufferSize + kMaxCloserSize);
+
+	const char *data = buffer.Buffer_char ();
+
+	uint64 readPos	 = packetOffset;
+	uint64 dataStart = packetOffset;
+
+	uint32 carryCount = 0;
+
+	while (true)
+		{
+
+		dng_abort_sniffer::SniffForAbort (stream.Sniffer ());
+
+		const uint32 readCount = (uint32) Min_uint64 (packetEnd - readPos,
+													  kBufferSize);
+
+		if (readCount)
+			{
+
+			stream.SetReadPosition (readPos);
+
+			stream.Get (buffer.Buffer_char () + carryCount, readCount);
+
+			readPos += readCount;
+
+			}
+
+		const uint32 validCount = carryCount + readCount;
+
+		const bool atEnd = (readPos == packetEnd);
+
+		// Until the end, only scan starts that leave room for a whole
+		// closer; the rest is carried into the next read.
+
+		const uint32 scanLimit = atEnd ? validCount
+							   : (validCount >= kMaxCloserSize
+								  ? validCount - kMaxCloserSize + 1
+								  : 0);
+
+		for (uint32 j = 0; j < scanLimit; j++)
+			{
+
+			if (data [j] != '<' ||
+				j + 1 >= validCount ||
+				data [j + 1] != '/')
+				{
+				continue;
+				}
+
+			for (uint32 ns = 0; ns < kEmbeddedXMPTableNamespaceCount; ns++)
+				{
+
+				const char *prefix = kEmbeddedXMPTableNamespaces [ns];
+
+				const uint32 prefixSize = (uint32) strlen (prefix);
+
+				const uint32 closerSize = 2 + prefixSize + 6 + 32 + 1;
+
+				if (j + closerSize > validCount ||
+					memcmp (data + j + 2, prefix, prefixSize) != 0 ||
+					memcmp (data + j + 2 + prefixSize, "Table_", 6) != 0 ||
+					data [j + closerSize - 1] != '>')
+					{
+					continue;
+					}
+
+				embedded_xmp_closer closer;
+
+				closer.fNamespace = ns;
+				closer.fOffset	  = dataStart + j;
+
+				memcpy (closer.fHex,
+						data + j + 2 + prefixSize + 6,
+						sizeof (closer.fHex));
+
+				closers.push_back (closer);
+
+				if (closers.size () > kMaxClosers)
+					return false;
+
+				break;
+
+				}
+
+			}
+
+		if (atEnd)
+			break;
+
+		carryCount = validCount - scanLimit;
+
+		memmove (buffer.Buffer_char (), data + scanLimit, carryCount);
+
+		dataStart += scanLimit;
+
+		}
+
+	std::sort (closers.begin (), closers.end ());
+
+	return true;
+
+	}
+
+/*****************************************************************************/
+
+static bool FindEmbeddedXMPTable (dng_stream &stream,
+								  uint64 packetOffset,
+								  uint64 packetEnd,
+								  uint64 &searchOffset,
+								  const std::vector<embedded_xmp_closer> &closers,
+								  embedded_xmp_table_entry &entry)
+	{
+
+	const char kTablePrefix [] = "Table_";
+	const char * const *kNamespaces = kEmbeddedXMPTableNamespaces;
+
+	while (searchOffset < packetEnd)
+		{
+
+		uint64 tableOffset = 0;
+
+		if (!FindPatternInStream (stream,
+							  searchOffset,
+							  packetEnd - searchOffset,
+							  kTablePrefix,
+							  (uint32) strlen (kTablePrefix),
+							  tableOffset))
+			{
+			searchOffset = packetEnd;
+			return false;
+			}
+
+		searchOffset = tableOffset + strlen (kTablePrefix);
+
+		if (packetEnd - tableOffset < strlen (kTablePrefix) + 32)
+			continue;
+
+		char fingerprintString [33];
+
+		stream.SetReadPosition (tableOffset + strlen (kTablePrefix));
+		stream.Get (fingerprintString, 32);
+		fingerprintString [32] = 0;
+
+		if (!entry.fFingerprint.FromUtf8HexString (fingerprintString) ||
+			!entry.fFingerprint.IsValid ())
+			continue;
+
+		const uint64 tableNameEnd = tableOffset + strlen (kTablePrefix) + 32;
+
+		for (uint32 nsIndex = 0;
+			 nsIndex < kEmbeddedXMPTableNamespaceCount;
+			 nsIndex++)
+			{
+
+			const char *namespacePrefix = kNamespaces [nsIndex];
+
+			const uint32 namespaceSize = (uint32) strlen (namespacePrefix);
+
+			// Compact form: crs:Table_<fingerprint>="data"
+
+			if (tableOffset >= packetOffset + namespaceSize + 1 &&
+				packetEnd - tableNameEnd >= 2 &&
+				StreamRangeMatches (stream,
+								tableOffset - namespaceSize,
+								namespacePrefix,
+								namespaceSize) &&
+				StreamRangeIsXMPPacketWhitespace (stream,
+											  tableOffset - namespaceSize - 1,
+											  1) &&
+				StreamRangeMatches (stream, tableNameEnd, "=\"", 2))
+				{
+
+				const uint64 dataOffset = tableNameEnd + 2;
+				uint64 dataEnd = 0;
+
+				if (!FindPatternInStream (stream,
+									  dataOffset,
+									  packetEnd - dataOffset,
+									  "\"",
+									  1,
+									  dataEnd))
+					continue;
+
+				entry.fDataOffset = dataOffset;
+				entry.fDataBytes = dataEnd - dataOffset;
+				entry.fWrapperOffset = tableOffset - namespaceSize;
+				entry.fWrapperBytes = dataEnd + 1 - entry.fWrapperOffset;
+
+				searchOffset = dataEnd + 1;
+
+				return true;
+
+				}
+
+			// Non-compact form:
+			// <crs:Table_<fingerprint>>data</crs:Table_<fingerprint>>
+
+			if (tableOffset >= packetOffset + namespaceSize + 1 &&
+				packetEnd - tableNameEnd >= 1 &&
+				StreamRangeMatches (stream,
+								tableOffset - namespaceSize - 1,
+								"<",
+								1) &&
+				StreamRangeMatches (stream,
+								tableOffset - namespaceSize,
+								namespacePrefix,
+								namespaceSize) &&
+				StreamRangeMatches (stream, tableNameEnd, ">", 1))
+				{
+
+				const uint64 dataOffset = tableNameEnd + 1;
+
+				// CR-4208475 U-M3: Look up the first exact closer at or after
+				// the data in the packet's closer index (same result as the
+				// former search to the end of the packet, without the
+				// quadratic rescans).
+
+				embedded_xmp_closer key;
+
+				key.fNamespace = nsIndex;
+				key.fOffset	   = dataOffset;
+
+				memcpy (key.fHex, fingerprintString, sizeof (key.fHex));
+
+				auto closer = std::lower_bound (closers.begin (),
+												closers.end (),
+												key);
+
+				if (closer == closers.end () ||
+					closer->fNamespace != nsIndex ||
+					memcmp (closer->fHex, key.fHex, sizeof (key.fHex)) != 0)
+					{
+					continue;
+					}
+
+				const uint64 dataEnd = closer->fOffset;
+
+				const uint64 endPatternSize = 2 + namespaceSize +
+											  (uint64) strlen (kTablePrefix) +
+											  32 + 1;
+
+				entry.fDataOffset = dataOffset;
+				entry.fDataBytes = dataEnd - dataOffset;
+				entry.fWrapperOffset = tableOffset - namespaceSize - 1;
+				entry.fWrapperBytes = dataEnd + endPatternSize -
+									  entry.fWrapperOffset;
+
+				searchOffset = dataEnd + endPatternSize;
+
+				return true;
+
+				}
+
+			}
+
+		}
+
+	return false;
+
+	}
+
+/*****************************************************************************/
+
+static void CopyEmbeddedXMPRange (dng_stream &src,
+								  uint64 offset,
+								  uint64 count,
+								  dng_memory_stream &dst)
+	{
+
+	if (dst.Length () > kMaxEmbeddedXMPBlockSize ||
+		count > kMaxEmbeddedXMPBlockSize - dst.Length ())
+		ThrowBadFormat ("XMP block too large");
+
+	src.SetReadPosition (offset);
+	src.CopyToStream (dst, count);
+
+	}
+
+/*****************************************************************************/
+
+// Returns a caller-owned compact XMP block when at least one recognized table
+// is extracted, or a non-owning null pointer when no table is found.
+
+static dng_memory_block * CompactEmbeddedXMPBigTables
+	(dng_host &host,
+	 dng_stream &stream,
+	 uint64 offset,
+	 uint32 count,
+	 dng_big_table_dictionary &dictionary)
+	{
+
+	const uint64 packetEnd = SafeUint64Add (offset, count);
+
+	dng_memory_stream compactXMP (host.Allocator ());
+
+	uint64 sourceOffset = offset;
+	uint64 searchOffset = offset;
+	uint32 addedTableBytes = 0;
+	bool foundTable = false;
+
+	embedded_xmp_table_entry entry;
+
+	// CR-4208475 U-M3: Index the closing tags once, so that openers without
+	// closers cannot make the table search quadratic.
+
+	std::vector<embedded_xmp_closer> closers;
+
+	if (!IndexEmbeddedXMPClosers (stream, offset, packetEnd, closers))
+		{
+		return NULL;
+		}
+
+	while (FindEmbeddedXMPTable (stream,
+								  offset,
+								  packetEnd,
+								  searchOffset,
+								  closers,
+								  entry))
+		{
+
+		foundTable = true;
+
+		CopyEmbeddedXMPRange (stream,
+							  sourceOffset,
+							  entry.fWrapperOffset - sourceOffset,
+							  compactXMP);
+
+		if (!dictionary.HasTable (entry.fFingerprint))
+			{
+
+			if (entry.fDataBytes > 0xFFFFFFFFu)
+				ThrowBadFormat ("Embedded XMP big table too large");
+
+			dng_ref_counted_block tableBlock;
+
+			dng_big_table::ASCIItoBinary
+				(stream,
+				 entry.fDataOffset,
+				 (uint32) entry.fDataBytes,
+				 kMaxEmbeddedXMPBigTableDataSize - addedTableBytes,
+				 tableBlock);
+
+			addedTableBytes = SafeUint32Add (addedTableBytes,
+										 tableBlock.LogicalSize ());
+
+			if (tableBlock.LogicalSize ())
+				dictionary.AddTable (entry.fFingerprint, tableBlock);
+
+			}
+
+		sourceOffset = entry.fWrapperOffset + entry.fWrapperBytes;
+
+		}
+
+	if (!foundTable)
+		return nullptr;
+
+	CopyEmbeddedXMPRange (stream,
+							  sourceOffset,
+							  packetEnd - sourceOffset,
+							  compactXMP);
+
+	return compactXMP.AsMemoryBlock (host.Allocator ());
+
+	}
+
+/*****************************************************************************/
+
+static dng_fingerprint StreamRangeFingerprint (dng_stream &stream,
+											   uint64 offset,
+											   uint32 count)
+	{
+
+	const uint32 kBufferSize = 64u * 1024u;
+
+	dng_memory_data buffer (kBufferSize);
+	dng_md5_direct_printer printer;
+
+	uint64 position = offset;
+	uint32 remaining = count;
+
+	while (remaining)
+		{
+
+		dng_abort_sniffer::SniffForAbort (stream.Sniffer ());
+
+		const uint32 readCount = Min_uint32 (remaining, kBufferSize);
+
+		stream.SetReadPosition (position);
+		stream.Get (buffer.Buffer (), readCount);
+
+		printer.ProcessPtr (buffer.Buffer (), readCount);
+
+		position += readCount;
+		remaining -= readCount;
+
+		}
+
+	return printer.Result ();
+
+	}
+
+/*****************************************************************************/
+
+// CR-4209376: Some legacy DNG files contain small valid XMP packets with
+// pathological amounts of packet padding.  Keep the embedded metadata block
+// allocation cap, but allow these files after verifying that the oversized
+// portion is only XML packet whitespace and trimming it to a normal reserve.
+// Returns a caller-owned block containing the bounded XMP representation.
+
+static dng_memory_block * ReadEmbeddedXMPBlock (dng_host &host,
+												dng_stream &stream,
+												uint64 offset,
+												uint32 count,
+												dng_big_table_dictionary &dictionary,
+												dng_fingerprint &sourceDigest)
+	{
+
+	if (count <= kMaxEmbeddedXMPBlockSize)
+		{
+
+		AutoPtr<dng_memory_block> block (host.Allocate (count));
+
+		stream.SetReadPosition (offset);
+
+		stream.Get (block->Buffer (),
+					block->LogicalSize ());
+
+		return block.Release ();
+
+		}
+
+	// CR-4209376: Large panorama edits can contain hundreds of megabytes of
+	// encoded filter image tables. Extract recognized table properties directly
+	// from the file stream, deduplicate them by fingerprint, and retain the
+	// ordinary XMP under the original allocation cap.
+
+	sourceDigest = StreamRangeFingerprint (stream, offset, count);
+
+	if (dng_memory_block *block = CompactEmbeddedXMPBigTables (host,
+															   stream,
+															   offset,
+															   count,
+															   dictionary))
+		return block;
+
+	const char kXMPMetaEnd [] = "</x:xmpmeta>";
+	const char kXMPPacketEndStart [] = "<?xpacket end=";
+	const char kXMPPacketEndClose [] = "?>";
+
+	uint64 xmpMetaEndOffset = 0;
+
+	if (!FindPatternInStream (stream,
+							  offset,
+							  kMaxEmbeddedXMPBlockSize,
+							  kXMPMetaEnd,
+							  (uint32) strlen (kXMPMetaEnd),
+							  xmpMetaEndOffset))
+		{
+		ThrowBadFormat ("XMP block too large");
+		}
+
+	uint64 contentEndOffset = xmpMetaEndOffset + strlen (kXMPMetaEnd);
+
+	uint64 packetEndStartOffset = 0;
+
+	if (!FindPatternInStream (stream,
+							  contentEndOffset,
+							  offset + count - contentEndOffset,
+							  kXMPPacketEndStart,
+							  (uint32) strlen (kXMPPacketEndStart),
+							  packetEndStartOffset))
+		{
+		ThrowBadFormat ("XMP block too large");
+		}
+
+	if (!StreamRangeIsXMPPacketWhitespace (stream,
+										   contentEndOffset,
+										   packetEndStartOffset - contentEndOffset))
+		{
+		ThrowBadFormat ("XMP block too large");
+		}
+
+	uint64 packetEndCloseOffset = 0;
+
+	if (!FindPatternInStream (stream,
+							  packetEndStartOffset,
+							  offset + count - packetEndStartOffset,
+							  kXMPPacketEndClose,
+							  (uint32) strlen (kXMPPacketEndClose),
+							  packetEndCloseOffset))
+		{
+		ThrowBadFormat ("XMP block too large");
+		}
+
+	uint64 packetEndOffset = packetEndCloseOffset + strlen (kXMPPacketEndClose);
+
+	if (!StreamRangeIsXMPPacketWhitespace (stream,
+										   packetEndOffset,
+										   offset + count - packetEndOffset))
+		{
+		ThrowBadFormat ("XMP block too large");
+		}
+
+	uint32 contentSize = (uint32) (contentEndOffset - offset);
+	uint32 trailerSize = (uint32) (packetEndOffset - packetEndStartOffset);
+
+	// CR-4208475 Q-H1: Validate the complete retained size before narrowing so
+	// a near-4 GiB packet trailer cannot wrap the allocation below the cap.
+
+	const uint64 trimmedSize64 =
+		SafeUint64Add (contentSize,
+					   kTrimmedEmbeddedXMPPaddingSize,
+					   trailerSize);
+
+	if (trimmedSize64 > kMaxEmbeddedXMPBlockSize)
+		{
+		ThrowBadFormat ("XMP block too large");
+		}
+
+	const uint32 trimmedSize = (uint32) trimmedSize64;
+
+	AutoPtr<dng_memory_block> block (host.Allocate (trimmedSize));
+
+	uint8 *dst = block->Buffer_uint8 ();
+
+	stream.SetReadPosition (offset);
+
+	stream.Get (dst, contentSize);
+
+	memset (dst + contentSize, ' ', kTrimmedEmbeddedXMPPaddingSize);
+
+	stream.SetReadPosition (packetEndStartOffset);
+
+	stream.Get (dst + contentSize + kTrimmedEmbeddedXMPPaddingSize,
+				trailerSize);
+
+	return block.Release ();
+
+	}
+
 /*****************************************************************************/
 
 void dng_semantic_mask::CalcMaskSubArea (dng_point &origin,
 										 dng_rect &wholeImageArea) const
 	{
 
-	origin.v = (int32) fMaskSubArea [0];	 // top
-	origin.h = (int32) fMaskSubArea [1];	 // left
+	origin.v = ConvertUint32ToInt32 (fMaskSubArea [0]);	 // top
+	origin.h = ConvertUint32ToInt32 (fMaskSubArea [1]);	 // left
 
 	wholeImageArea.t = (int32) 0;
 	wholeImageArea.l = (int32) 0;
-	wholeImageArea.b = (int32) fMaskSubArea [3]; // height
-	wholeImageArea.r = (int32) fMaskSubArea [2]; // width
+	wholeImageArea.b = ConvertUint32ToInt32 (fMaskSubArea [3]); // height
+	wholeImageArea.r = ConvertUint32ToInt32 (fMaskSubArea [2]); // width
 	
 	}
 
@@ -75,22 +860,29 @@ bool dng_semantic_mask::IsMaskSubAreaValid () const
 		return false;
 		}
 
-	dng_point origin;
-
-	dng_rect wholeImageArea;
-
-	CalcMaskSubArea (origin, wholeImageArea);
-
 	const dng_point maskSize = fMask->Bounds ().Size ();
 
-	dng_rect crop;
+	// CR-4208475 Q-M8: Validate untrusted unsigned geometry before narrowing
+	// or constructing signed rectangle endpoints.
 
-	crop.t = origin.v;
-	crop.l = origin.h;
-	crop.b = origin.v + maskSize.v;
-	crop.r = origin.h + maskSize.h;
+	if (fMaskSubArea [0] > (uint32) INT32_MAX ||
+		fMaskSubArea [1] > (uint32) INT32_MAX ||
+		fMaskSubArea [2] > (uint32) INT32_MAX ||
+		fMaskSubArea [3] > (uint32) INT32_MAX ||
+		maskSize.v <= 0 ||
+		maskSize.h <= 0)
+		{
+		return false;
+		}
 
-	if ((crop & wholeImageArea) != crop)
+	const uint64 cropBottom =
+		SafeUint64Add (fMaskSubArea [0], (uint32) maskSize.v);
+
+	const uint64 cropRight =
+		SafeUint64Add (fMaskSubArea [1], (uint32) maskSize.h);
+
+	if (cropBottom > fMaskSubArea [3] ||
+		cropRight > fMaskSubArea [2])
 		{
 		return false;
 		}
@@ -578,7 +1370,7 @@ dng_fingerprint dng_metadata::IPTCDigest (bool includePadding) const
 	if (IPTCLength ())
 		{
 		
-		dng_md5_printer printer;
+		dng_md5_direct_printer printer;
 		
 		const uint8 *data = (const uint8 *) IPTCData ();
 		
@@ -604,7 +1396,7 @@ dng_fingerprint dng_metadata::IPTCDigest (bool includePadding) const
 				
 			}
 		
-		printer.Process (data, count);
+		printer.ProcessPtr (data, count);
 						 
 		return printer.Result ();
 			
@@ -723,15 +1515,27 @@ void dng_metadata::SetEmbeddedXMP (dng_host &host,
 								   const void *buffer,
 								   uint32 count)
 	{
+
+	dng_md5_direct_printer printer;
+
+	printer.ProcessPtr (buffer, count);
+
+	SetEmbeddedXMP (host, buffer, count, printer.Result ());
+
+	}
+
+/*****************************************************************************/
+
+void dng_metadata::SetEmbeddedXMP (dng_host &host,
+								   const void *buffer,
+								   uint32 count,
+								   const dng_fingerprint &sourceDigest)
+	{
 	
 	if (SetXMP (host, buffer, count))
 		{
-		
-		dng_md5_printer printer;
-		
-		printer.Process (buffer, count);
-		
-		fEmbeddedXMPDigest = printer.Result ();
+
+		fEmbeddedXMPDigest = sourceDigest;
 		
 		// Remove any sidecar specific tags from embedded XMP.
 		
@@ -1331,9 +2135,12 @@ uint32 dng_negative::ProfileCount () const
 
 const dng_camera_profile & dng_negative::ProfileByIndex (uint32 index) const
 	{
+
+	// CR-4208475 Q-L11: This is a public release-build precondition, not a
+	// debug-only invariant.
 	
-	DNG_ASSERT (index < ProfileCount (),
-				"Invalid index for ProfileByIndex");
+	DNG_REQUIRE (index < ProfileCount () && fCameraProfile [index] != NULL,
+				 "Invalid index for ProfileByIndex");
 				
 	return *fCameraProfile [index];
 		
@@ -1365,10 +2172,11 @@ bool dng_negative::GetProfileByMetadata
 					dng_camera_profile &foundProfile) const
 	{
 	
-	if (metadata.fIndex >= 0)
+	if (metadata.fIndex >= 0 &&
+		(uint32) metadata.fIndex < ProfileCount ())
 		{
 		
-		foundProfile = ProfileByIndex (metadata.fIndex);
+		foundProfile = ProfileByIndex ((uint32) metadata.fIndex);
 		
 		return true;
 		
@@ -1606,7 +2414,8 @@ bool dng_negative::GetProfileByIDFromList (const dng_profile_metadata_list &list
 
 bool dng_negative::GetProfileToEmbedFromList (const dng_profile_metadata_list &list,
 											  const dng_metadata & /* metadata */,
-											  dng_camera_profile &foundProfile) const
+											  dng_camera_profile &foundProfile,
+											  bool /* skipAdobeStandard = false */) const
 	{
 	
 	 // How many profiles in list?
@@ -1704,7 +2513,8 @@ bool dng_negative::GetProfileByID (const dng_camera_profile_id &id,
 /*****************************************************************************/
 
 bool dng_negative::GetProfileToEmbed (const dng_metadata &metadata,
-									  dng_camera_profile &foundProfile) const
+									  dng_camera_profile &foundProfile,
+									  bool skipAdobeStandard /* = false */) const
 	{
 	
 	// Monochrome negatives don't have profiles.
@@ -1724,7 +2534,8 @@ bool dng_negative::GetProfileToEmbed (const dng_metadata &metadata,
 	
 	return GetProfileToEmbedFromList (list,
 									  metadata,
-									  foundProfile);
+									  foundProfile,
+									  skipAdobeStandard);
 	
 	}
 							   
@@ -1757,7 +2568,7 @@ dng_fingerprint dng_negative::FindImageDigest (dng_host &host,
 											   const dng_image &image)
 	{
 	
-	dng_md5_printer printer;
+	dng_md5_direct_printer printer;
 	
 	dng_pixel_buffer buffer (image.Bounds (), 
 							 0, 
@@ -1806,9 +2617,9 @@ dng_fingerprint dng_negative::FindImageDigest (dng_host &host,
 		
 		image.Get (buffer);
 		
-		uint32 count = buffer.fArea.H () *
-					   buffer.fRowStep *
-					   buffer.fPixelSize;
+		uint32 count = SafeUint32Mult (buffer.fArea.H (),
+									   (uint32) buffer.fRowStep,
+									   buffer.fPixelSize);
 					   
 		#if qDNGBigEndian
 		
@@ -1844,8 +2655,8 @@ dng_fingerprint dng_negative::FindImageDigest (dng_host &host,
 		
 		#endif
 
-		printer.Process (buffer.fData,
-						 count);
+		printer.ProcessPtr (buffer.fData,
+							count);
 		
 		}
 			
@@ -1932,16 +2743,26 @@ class dng_find_new_raw_image_digest_task : public dng_area_task
 			,	fTilesDown	 (0)
 			,	fTileCount	 (0)
 			,	fTileHash    ()
-			
+
 			{
-			
+
 			fMinTaskArea = 1;
-									
+
+			// CR-4208475 N-M5: reject empty image bounds before fUnitCell
+			// collapses to (0, 0) and Start / Process divide by it. The
+			// digest API has no meaningful answer for an empty image, so
+			// fail-closed mirrors the D-1-8 dng_tile_iterator pattern.
+
+			if (fImage.Bounds ().IsEmpty ())
+				{
+				ThrowProgramError ("Empty image bounds in tile digest task");
+				}
+
 			fUnitCell = dng_point (Min_int32 (kTileSize, fImage.Bounds ().H ()),
 								   Min_int32 (kTileSize, fImage.Bounds ().W ()));
-								   
+
 			fMaxTileSize = fUnitCell;
-						
+
 			}
 	
 		virtual void Start (uint32 threadCount,
@@ -1959,7 +2780,7 @@ class dng_find_new_raw_image_digest_task : public dng_area_task
 			fTilesAcross = (fImage.Bounds ().W () + fUnitCell.h - 1) / fUnitCell.h;
 			fTilesDown	 = (fImage.Bounds ().H () + fUnitCell.v - 1) / fUnitCell.v;
 			
-			fTileCount = fTilesAcross * fTilesDown;
+			fTileCount = SafeUint32Mult (fTilesAcross, fTilesDown);
 						 
 			fTileHash.Reset (fTileCount);
 			
@@ -2001,9 +2822,9 @@ class dng_find_new_raw_image_digest_task : public dng_area_task
 			
 			fImage.Get (buffer);
 			
-			uint32 count = buffer.fPlaneStep *
-						   buffer.fPlanes *
-						   buffer.fPixelSize;
+			uint32 count = SafeUint32Mult ((uint32) buffer.fPlaneStep,
+										   buffer.fPlanes,
+										   buffer.fPixelSize);
 			
 			#if qDNGBigEndian
 			
@@ -2039,9 +2860,9 @@ class dng_find_new_raw_image_digest_task : public dng_area_task
 
 			#endif
 			
-			dng_md5_printer printer;
+			dng_md5_direct_printer printer;
 			
-			printer.Process (buffer.fData, count);
+			printer.ProcessPtr (buffer.fData, count);
 							 
 			fTileHash [tileIndex] = printer.Result ();
 			
@@ -2050,12 +2871,12 @@ class dng_find_new_raw_image_digest_task : public dng_area_task
 		dng_fingerprint Result ()
 			{
 			
-			dng_md5_printer printer;
+			dng_md5_direct_printer printer;
 			
 			for (uint32 tileIndex = 0; tileIndex < fTileCount; tileIndex++)
 				{
 				
-				printer.Process (fTileHash [tileIndex] . data, 16);
+				printer.Process (fTileHash [tileIndex]);
 				
 				}
 				
@@ -2163,11 +2984,11 @@ void dng_negative::FindNewRawImageDigest (dng_host &host) const
 				
 			// Combine the two digests into a single digest.
 			
-			dng_md5_printer printer;
+			dng_md5_direct_printer printer;
 			
-			printer.Process (fNewRawImageDigest.data, 16);
+			printer.Process (fNewRawImageDigest);
 			
-			printer.Process (maskDigest.data, 16);
+			printer.Process (maskDigest);
 			
 			fNewRawImageDigest = printer.Result ();
 			
@@ -2291,7 +3112,7 @@ void dng_negative::ValidateRawImageDigest (dng_host &host)
 						
 						for (uint32 j = 4; j < 16; j++)
 							{
-							matchLast12 = matchLast12 && (oldDigest.data [j] == fRawImageDigest.data [j]);
+							matchLast12 = matchLast12 && (oldDigest.Data () [j] == fRawImageDigest.Data () [j]);
 							}
 							
 						if (matchLast12)
@@ -2305,10 +3126,10 @@ void dng_negative::ValidateRawImageDigest (dng_host &host)
 					// bytes, but for all those files that I have seen so far the
 					// resulting first four bytes are 0x08 0x00 0x00 0x00.
 					
-					if (oldDigest.data [0] == 0x08 &&
-						oldDigest.data [1] == 0x00 &&
-						oldDigest.data [2] == 0x00 &&
-						oldDigest.data [3] == 0x00)
+					if (oldDigest.Data () [0] == 0x08 &&
+						oldDigest.Data () [1] == 0x00 &&
+						oldDigest.Data () [2] == 0x00 &&
+						oldDigest.Data () [3] == 0x00)
 						{
 						return;
 						}
@@ -2337,12 +3158,12 @@ dng_fingerprint dng_negative::RawDataUniqueID () const
 	if (fRawDataUniqueID.IsValid () && fEnhanceParams.NotEmpty ())
 		{
 		
-		dng_md5_printer printer;
+		dng_md5_direct_printer printer;
 		
-		printer.Process (fRawDataUniqueID.data, 16);
+		printer.Process (fRawDataUniqueID);
 		
-		printer.Process (fEnhanceParams.Get	   (),
-						 fEnhanceParams.Length ());
+		printer.ProcessPtr (fEnhanceParams.Get	  (),
+							fEnhanceParams.Length ());
 			
 		return printer.Result ();
 
@@ -2364,7 +3185,7 @@ void dng_negative::FindRawDataUniqueID (dng_host &host) const
 	if (RawDataUniqueID ().IsNull ())
 		{
 		
-		dng_md5_printer_stream printer;
+		dng_md5_printer_le_stream printer;
 		
 		// If we have a raw lossy image, it is much faster to use its digest as
 		// part of the unique ID since the data size is much smaller. We
@@ -2376,8 +3197,7 @@ void dng_negative::FindRawDataUniqueID (dng_host &host) const
 			
 			FindRawLossyCompressedImageDigest (host);
 			
-			printer.Put (fRawLossyCompressedImageDigest.data,
-						 uint32 (sizeof (fRawLossyCompressedImageDigest.data)));
+			printer.Put (fRawLossyCompressedImageDigest);
 			
 			}
 
@@ -2388,7 +3208,7 @@ void dng_negative::FindRawDataUniqueID (dng_host &host) const
 		
 			FindNewRawImageDigest (host);
 					
-			printer.Put (fNewRawImageDigest.data, 16);
+			printer.Put (fNewRawImageDigest);
 			
 			}
 		
@@ -2463,10 +3283,10 @@ void dng_negative::FindOriginalRawFileDigest () const
 	if (fOriginalRawFileDigest.IsNull () && fOriginalRawFileData.Get ())
 		{
 		
-		dng_md5_printer printer;
+		dng_md5_direct_printer printer;
 		
-		printer.Process (fOriginalRawFileData->Buffer	   (),
-						 fOriginalRawFileData->LogicalSize ());
+		printer.ProcessPtr (fOriginalRawFileData->Buffer	  (),
+							fOriginalRawFileData->LogicalSize ());
 					
 		fOriginalRawFileDigest = printer.Result ();
 	
@@ -2559,13 +3379,22 @@ dng_rect dng_negative::DefaultCropArea () const
 			result.l -= result.r - imageSize.h;
 			result.r  = imageSize.h;
 			}
-			
+
+		// Clamp left/top to zero: if the crop size exceeds the image size
+		// the slide-back above can produce a negative origin, which would
+		// cause Trim() to shift the pixel buffer pointer before the
+		// allocation.
+
+		result.l = Max_int32 (0, result.l);
+
 		if (result.b > imageSize.v)
 			{
 			result.t -= result.b - imageSize.v;
 			result.b  = imageSize.v;
 			}
-			
+
+		result.t = Max_int32 (0, result.t);
+
 		}
 		
 	return result;
@@ -2670,6 +3499,12 @@ void dng_negative::SetBlackLevel (real64 black,
 								  int32 plane)
 	{
 
+	// CR-4209661 T-L5: Bound the plane index (negative means all planes)
+	// before touching the fixed-size black level arrays.
+
+	DNG_REQUIRE (plane < (int32) kMaxColorPlanes,
+				 "Invalid plane in SetBlackLevel");
+
 	NeedLinearizationInfo ();
 	
 	dng_linearization_info &info = *fLinearizationInfo.Get ();
@@ -2708,6 +3543,11 @@ void dng_negative::SetQuadBlacks (real64 black0,
 								  real64 black3,
 								  int32 plane)
 	{
+
+	// CR-4209661 T-L5: Bound the plane index (negative means all planes).
+
+	DNG_REQUIRE (plane < (int32) kMaxColorPlanes,
+				 "Invalid plane in SetQuadBlacks");
 	
 	NeedLinearizationInfo ();
 	
@@ -2750,6 +3590,11 @@ void dng_negative::SetQuadBlacks (real64 black0,
 void dng_negative::Set6x6Blacks (real64 blacks6x6 [36],
 								  int32 plane)
 	{
+
+	// CR-4209661 T-L5: Bound the plane index (negative means all planes).
+
+	DNG_REQUIRE (plane < (int32) kMaxColorPlanes,
+				 "Invalid plane in Set6x6Blacks");
 	
 	NeedLinearizationInfo ();
 	
@@ -2884,6 +3729,12 @@ uint32 dng_negative::WhiteLevel (uint32 plane) const
 	
 	if (fLinearizationInfo.Get ())
 		{
+
+		// CR-4209661 T-L5: Bound the plane index before reading the
+		// fixed-size white level array.
+
+		DNG_REQUIRE (plane < kMaxColorPlanes,
+					 "Invalid plane in WhiteLevel");
 		
 		const dng_linearization_info &info = *fLinearizationInfo.Get ();
 										
@@ -2907,6 +3758,11 @@ uint32 dng_negative::WhiteLevel (uint32 plane) const
 void dng_negative::SetWhiteLevel (uint32 white,
 								  int32 plane)
 	{
+
+	// CR-4209661 T-L5: Bound the plane index (negative means all planes).
+
+	DNG_REQUIRE (plane < (int32) kMaxColorPlanes,
+				 "Invalid plane in SetWhiteLevel");
 
 	NeedLinearizationInfo ();
 	
@@ -2956,6 +3812,12 @@ void dng_negative::SetColorKeys (ColorKeyCode color0,
 
 void dng_negative::SetBayerMosaic (uint32 phase)
 	{
+
+	// CR-4208475 U-L18: Other phases set no pattern samples, leaving the
+	// previous ones under the new size.
+
+	DNG_REQUIRE (phase < 4,
+				 "Bad phase in SetBayerMosaic.");
 	
 	NeedMosaicInfo ();
 	
@@ -3018,6 +3880,11 @@ void dng_negative::SetBayerMosaic (uint32 phase)
 
 void dng_negative::SetFujiMosaic (uint32 phase)
 	{
+
+	// CR-4208475 U-L18: As in SetBayerMosaic.
+
+	DNG_REQUIRE (phase < 2,
+				 "Bad phase in SetFujiMosaic.");
 	
 	NeedMosaicInfo ();
 	
@@ -3070,6 +3937,13 @@ void dng_negative::SetFujiMosaic (uint32 phase)
 
 void dng_negative::SetFujiMosaic6x6 (uint32 phase)
 	{
+
+	const uint32 patSize = 6;
+
+	// CR-4208475 U-L18: Check the phase before changing the pattern.
+
+	DNG_REQUIRE (phase < patSize * patSize,
+				 "Bad phase in SetFujiMosaic6x6.");
 	
 	NeedMosaicInfo ();
 	
@@ -3078,8 +3952,6 @@ void dng_negative::SetFujiMosaic6x6 (uint32 phase)
 	ColorKeyCode color0 = (ColorKeyCode) info.fCFAPlaneColor [0];
 	ColorKeyCode color1 = (ColorKeyCode) info.fCFAPlaneColor [1];
 	ColorKeyCode color2 = (ColorKeyCode) info.fCFAPlaneColor [2];
-
-	const uint32 patSize = 6;
 	
 	info.fCFAPatternSize = dng_point (patSize, patSize);
 
@@ -3124,9 +3996,6 @@ void dng_negative::SetFujiMosaic6x6 (uint32 phase)
 	info.fCFAPattern [5] [3] = color1;
 	info.fCFAPattern [5] [4] = color2;
 	info.fCFAPattern [5] [5] = color1;
-
-	DNG_REQUIRE (phase < patSize * patSize,
-				 "Bad phase in SetFujiMosaic6x6.");
 
 	if (phase > 0)
 		{
@@ -3529,26 +4398,103 @@ void dng_negative::Parse (dng_host &host,
 				
 			// Extra profiles.
 
-			for (uint32 index = 0; index < (uint32) shared.fExtraCameraProfiles.size (); index++)
+			// CR-4208475 A1-9: An entry that repeats an earlier profile IFD
+			// (see dng_camera_profile_info::fAliasOfExtraProfile) gets a
+			// copy of the profile parsed for that earlier entry, instead of
+			// reparsing, revalidating, and rehashing the same tables. The
+			// copy is taken just before AddProfile, which may rename or
+			// delete the original, so each repeat passes through AddProfile
+			// exactly as a fresh parse would. A non-transient parse failure
+			// is remembered, since the same bytes would fail again.
+
+			const uint32 extraCount = (uint32) shared.fExtraCameraProfiles.size ();
+
+			std::vector<bool> isRepeated (extraCount, false);
+
+			for (uint32 index = 0; index < extraCount; index++)
 				{
+
+				const uint32 aliasOf =
+					shared.fExtraCameraProfiles [index].fAliasOfExtraProfile;
+
+				if (aliasOf < index)
+					{
+					isRepeated [aliasOf] = true;
+					}
+
+				}
+
+			std::vector<std::unique_ptr<dng_camera_profile>>
+				repeatSources (extraCount);
+
+			std::vector<bool> repeatSourceFailed (extraCount, false);
+
+			for (uint32 index = 0; index < extraCount; index++)
+				{
+
+				dng_camera_profile_info &profileInfo =
+					shared.fExtraCameraProfiles [index];
+
+				const uint32 aliasOf = profileInfo.fAliasOfExtraProfile;
+
+				const bool isAlias = (aliasOf < index);
+
+				if (isAlias && repeatSourceFailed [aliasOf])
+					{
+					continue;
+					}
 				
 				try
 					{
 
-					AutoPtr<dng_camera_profile> profile (new dng_camera_profile ());
-					
-					dng_camera_profile_info &profileInfo = shared.fExtraCameraProfiles [index];
-					
-					profile->Parse (stream, profileInfo);
-					
-					if (!profile->IsValid (shared.fCameraProfile.fColorPlanes))
+					AutoPtr<dng_camera_profile> profile;
+
+					if (isAlias && repeatSources [aliasOf])
 						{
-						
-						ThrowBadFormat ();
-						
+
+						const dng_camera_profile &source = *repeatSources [aliasOf];
+
+						profile.Reset (new dng_camera_profile (source));
+
 						}
-					
-					profile->SetWasReadFromDNG ();
+
+					else
+						{
+
+						profile.Reset (new dng_camera_profile ());
+						
+						profile->Parse (stream, profileInfo);
+						
+						if (!profile->IsValid (shared.fCameraProfile.fColorPlanes))
+							{
+							
+							ThrowBadFormat ();
+							
+							}
+						
+						profile->SetWasReadFromDNG ();
+
+						// Keep a copy for later repeats, with its render data
+						// fingerprint computed once so the copies share it.
+						// Apply AddProfile's fallback name first, since
+						// SetName clears the cached fingerprints.
+
+						if (isRepeated [index])
+							{
+
+							if (profile->Name ().IsEmpty ())
+								{
+								profile->SetName (kProfileName_Embedded);
+								}
+
+							(void) profile->RenderDataFingerprint ();
+
+							repeatSources [index].reset
+								(new dng_camera_profile (*profile));
+
+							}
+
+						}
 					
 					AddProfile (profile);
 
@@ -3564,6 +4510,11 @@ void dng_negative::Parse (dng_host &host,
 						
 						throw;
 						
+						}
+
+					if (isRepeated [index] && !repeatSources [index])
+						{
+						repeatSourceFailed [index] = true;
 						}
 				
 					// Eat other parsing errors.
@@ -3975,13 +4926,38 @@ void dng_negative::PostParse (dng_host &host,
 			
 			// If the MakerNote is safe, preserve it as a MakerNote.
 			
-			if (IsMakerNoteSafe ())
+			if (IsMakerNoteSafe () && info.fTIFFBlockOriginalOffset != kDNGStreamInvalidOffset)
 				{
 
+				if (shared.fMakerNoteCount > kMaxEmbeddedMakerNoteBlockSize)
+					{
+					ThrowBadFormat ("MakerNote block too large");
+					}
+
 				AutoPtr<dng_memory_block> block (host.Allocate (shared.fMakerNoteCount));
-				
-				stream.SetReadPosition (shared.fMakerNoteOffset + info.fTIFFBlockOriginalOffset -
-																  info.fTIFFBlockOffset);
+
+				// CR-4208475 M-L6: Compute the MakerNote read position
+				// with explicit underflow / overflow checks instead of
+				// the open-coded `a + b - c` uint64 expression. The
+				// subtraction (fTIFFBlockOriginalOffset - fTIFFBlockOffset)
+				// can wrap when the original offset was below the current
+				// block offset, and the subsequent add can wrap on huge
+				// fMakerNoteOffset values. dng_stream::SetReadPosition
+				// already rejects an out-of-range position, but failing
+				// here gives a clearer diagnostic.
+
+				if (info.fTIFFBlockOriginalOffset < info.fTIFFBlockOffset)
+					{
+					ThrowBadFormat ("Inverted TIFF block offsets while "
+									"resolving MakerNote position");
+					}
+
+				uint64 makerNotePos =
+					SafeUint64Add (shared.fMakerNoteOffset,
+								   info.fTIFFBlockOriginalOffset -
+								   info.fTIFFBlockOffset);
+
+				stream.SetReadPosition (makerNotePos);
 					
 				stream.Get (block->Buffer (), shared.fMakerNoteCount);
 									
@@ -3995,6 +4971,11 @@ void dng_negative::PostParse (dng_host &host,
 		
 		if (shared.fIPTC_NAA_Count)
 			{
+
+			if (shared.fIPTC_NAA_Count > kMaxEmbeddedIPTCBlockSize)
+				{
+				ThrowBadFormat ("IPTC block too large");
+				}
 			
 			AutoPtr<dng_memory_block> block (host.Allocate (shared.fIPTC_NAA_Count));
 			
@@ -4015,17 +4996,50 @@ void dng_negative::PostParse (dng_host &host,
 		
 		if (shared.fXMPCount)
 			{
-			
-			AutoPtr<dng_memory_block> block (host.Allocate (shared.fXMPCount));
-			
-			stream.SetReadPosition (shared.fXMPOffset);
-			
-			stream.Get (block->Buffer	   (),
-						block->LogicalSize ());
-						
-			Metadata ().SetEmbeddedXMP (host,
-										block->Buffer	   (),
-										block->LogicalSize ());
+
+			dng_big_table_dictionary originalDictionary =
+				Metadata ().BigTableDictionary ();
+
+			dng_big_table_dictionary dictionary = originalDictionary;
+
+			dng_fingerprint sourceDigest;
+
+			AutoPtr<dng_memory_block> block (ReadEmbeddedXMPBlock (host,
+																   stream,
+																   shared.fXMPOffset,
+																   shared.fXMPCount,
+																   dictionary,
+																   sourceDigest));
+
+			Metadata ().SetBigTableDictionary (dictionary);
+
+			try
+				{
+
+				if (sourceDigest.IsValid ())
+					Metadata ().SetEmbeddedXMP (host,
+												 block->Buffer (),
+												 block->LogicalSize (),
+												 sourceDigest);
+
+				else
+					Metadata ().SetEmbeddedXMP (host,
+												 block->Buffer (),
+												 block->LogicalSize ());
+
+				}
+
+			catch (...)
+				{
+
+				Metadata ().SetBigTableDictionary (originalDictionary);
+
+				throw;
+
+				}
+
+			if (!Metadata ().HaveValidEmbeddedXMP ())
+				Metadata ().SetBigTableDictionary (originalDictionary);
 										
 			#if qDNGValidate
 			
@@ -4430,7 +5444,17 @@ void dng_negative::ReadStage1Image (dng_host &host,
 	if (fStage1Image->PixelType () == ttFloat)
 		{
 		
-		SetRawFloatBitDepth (rawIFD.fBitsPerSample [0]);
+		// If we are reading from a lossy JXL floating point image, and
+		// we are not keeping the lossy compressed data, we need to treat
+		// the raw floating point image as 32 bit, and ignore the bit
+		// depth that we fed into the JXL decoder.
+		
+		if (lossyImage.Get () || rawIFD.fCompression != ccJXL)
+			{
+			
+			SetRawFloatBitDepth (rawIFD.fBitsPerSample [0]);
+		
+			}
 		
 		}
 					  
@@ -5829,7 +6853,12 @@ dng_image * EncodeImageForCompression (dng_host &host,
 		{
 		return nullptr;
 		}
-  
+
+	if (srcImage.Planes () > kMaxColorPlanes)
+		{
+		ThrowBadFormat ();
+		}
+
 	real64 lower [kMaxColorPlanes];
 	real64 upper [kMaxColorPlanes];
 	
@@ -6593,10 +7622,17 @@ void dng_negative::LosslessCompressJXL (dng_host &host,
 		{
 		
 		AutoPtr<dng_jxl_image> lossyImage (new dng_jxl_image);
-		
+
+		// CR-4208475 R-M2: Encode the enhanced (stage 3) image here, matching
+		// this block's use_case_EnhancedImage intent and the raw-image block's
+		// use of RawImage (). The prior operand *RawTransparencyMask () was a
+		// copy-paste error: it dereferences a null pointer when the negative
+		// has no transparency mask (the guard above does not require one), and
+		// encodes the wrong pixels when a mask does exist.
+
 		lossyImage->Encode (host,
 							writer,
-							*RawTransparencyMask (),
+							*Stage3Image (),
 							nearLosslessOK ? dng_host::use_case_EnhancedImage
 										   : dng_host::use_case_LosslessEnhancedImage,
 							this);
@@ -6675,7 +7711,16 @@ void dng_negative::ConvertToProxy (dng_host &host,
 								   uint32 proxySize,
 								   uint64 proxyCount)
 	{
-	
+
+	// ConvertToProxy requires a valid default crop area. An empty rect here
+	// means the negative has no crop metadata, which is a file format error
+	// in this context.
+
+	if (DefaultCropArea ().IsEmpty ())
+		{
+		ThrowBadFormat ();
+		}
+
 	if (!proxySize)
 		{
 		proxySize = kMaxImageSide;
@@ -6874,6 +7919,16 @@ void dng_negative::ConvertToProxy (dng_host &host,
 
 	const dng_rect originalStage3Bounds = Stage3Image ()->Bounds ();
 
+	// Validate that the crop area is contained within the stage 3 image.
+	// A mismatch here indicates malformed file metadata (e.g. a large
+	// DefaultCropSize from the primary IFD applied to a smaller enhanced
+	// image), which is a file format error.
+
+	if (!originalStage3Bounds.Contains (defaultCropArea))
+		{
+		ThrowBadFormat ();
+		}
+
 	if (!rawImageOK)
 		{
 
@@ -7019,46 +8074,110 @@ void dng_negative::ConvertToProxy (dng_host &host,
 			}
 			
 		// Figure out the requested proxy pixel size.
-		
-		real64 aspectRatio = AspectRatio ();
-		
-		dng_point newSize (proxySize, proxySize);
-		
+
+		// CR-4208475 U-M7: The aspect ratio and final sizes come from file
+		// metadata, and the uint32 final sizes could wrap negative as int32.
+		// Validate the geometry, work in real64 and the unsigned domain,
+		// pin each axis to [1, INT32_MAX], enforce the pixel count after
+		// rounding, and only then convert to signed. Ordinary rounding is
+		// unchanged wherever the limits already hold.
+
+		const real64 aspectRatio = BaseAspectRatio ();
+
+		const real64 finalWidth	 = SquareWidth	() * DefaultScale ();
+		const real64 finalHeight = SquareHeight () * DefaultScale ();
+
+		if (!(aspectRatio > 0.0) || !std::isfinite (aspectRatio) ||
+			!(finalWidth  > 0.0) || !std::isfinite (finalWidth ) ||
+			!(finalHeight > 0.0) || !std::isfinite (finalHeight))
+			{
+			ThrowBadFormat ("Invalid proxy geometry");
+			}
+
+		static constexpr uint32 kMaxSide = (uint32) INT32_MAX;
+
+		// Positive extents, rounded or truncated, pinned to [1, kMaxSide].
+
+		auto roundExtent = [] (real64 x) -> uint32
+			{
+			return (x >= (real64) kMaxSide) ? kMaxSide
+											: Max_uint32 (1, Round_uint32 (x));
+			};
+
+		auto floorExtent = [] (real64 x) -> uint32
+			{
+			return (x >= (real64) kMaxSide) ? kMaxSide
+											: Max_uint32 (1, Floor_uint32 (x));
+			};
+
+		const uint32 maxH = roundExtent (finalWidth);
+		const uint32 maxV = roundExtent (finalHeight);
+
+		const uint32 side = Max_uint32 (1, Min_uint32 (proxySize, kMaxSide));
+
+		uint32 newH = side;
+		uint32 newV = side;
+
 		if (aspectRatio >= 1.0)
 			{
-			newSize.v = Max_int32 (1, Round_int32 (proxySize / aspectRatio));
+			newV = roundExtent (side / aspectRatio);
 			}
 		else
 			{
-			newSize.h = Max_int32 (1, Round_int32 (proxySize * aspectRatio));
+			newH = roundExtent (side * aspectRatio);
 			}
-			
-		newSize.v = Min_int32 (newSize.v, DefaultFinalHeight ());
-		newSize.h = Min_int32 (newSize.h, DefaultFinalWidth	 ());
-		
-		if ((uint64) newSize.v *
-			(uint64) newSize.h > proxyCount)
+
+		newV = Min_uint32 (newV, maxV);
+		newH = Min_uint32 (newH, maxH);
+
+		if ((uint64) newV * (uint64) newH > proxyCount)
 			{
+
+			// Size the long axis from the pixel count, within the requested
+			// side and its final size, leaving room for at least one pixel on
+			// the other axis. Derive the other axis, cap it by its final
+			// size, and then trim it if rounding pushed the total over the
+			// count.
 
 			if (aspectRatio >= 1.0)
 				{
-				
-				newSize.h = (uint32) sqrt (proxyCount * aspectRatio);
-				
-				newSize.v = Max_int32 (1, Round_int32 (newSize.h / aspectRatio));
-				
+
+				newH = floorExtent (sqrt ((real64) proxyCount * aspectRatio));
+
+				newH = (uint32) Min_uint64 (Min_uint32 (newH,
+														Min_uint32 (maxH, side)),
+											proxyCount);
+
+				newV = Min_uint32 (roundExtent (newH / aspectRatio), maxV);
+
+				if ((uint64) newV * (uint64) newH > proxyCount)
+					{
+					newV = (uint32) Max_uint64 (1, proxyCount / newH);
+					}
+
 				}
-				
+
 			else
 				{
-				
-				newSize.v = (uint32) sqrt (proxyCount / aspectRatio);
-				
-				newSize.h = Max_int32 (1, Round_int32 (newSize.v * aspectRatio));
-													   
+
+				newV = floorExtent (sqrt ((real64) proxyCount / aspectRatio));
+
+				newV = (uint32) Min_uint64 (Min_uint32 (newV,
+														Min_uint32 (maxV, side)),
+											proxyCount);
+
+				newH = Min_uint32 (roundExtent (newV * aspectRatio), maxH);
+
+				if ((uint64) newV * (uint64) newH > proxyCount)
+					{
+					newH = (uint32) Max_uint64 (1, proxyCount / newV);
+					}
+
 				}
-																   
+
 			}
+
+		const dng_point newSize ((int32) newV, (int32) newH);
 			
 		// If this is fewer pixels, downsample the stage 3 image to that size.
 		
@@ -7530,6 +8649,16 @@ void dng_negative::ResizeTransparencyToMatchStage3 (dng_host &host,
 			(TransparencyMask ()->PixelType () != ttByte && convertTo8Bit))
 			{
 			
+			if (host.SaveDNGVersion () != dngVersion_None && !convertTo8Bit)
+				{
+				
+				if (!fRawTransparencyMask.Get ())
+					{
+					fRawTransparencyMask.Reset (fTransparencyMask->Clone ());
+					}
+					
+				}
+			
 			AutoPtr<dng_image> newMask (host.Make_dng_image (fStage3Image->Bounds (),
 															 1,
 															 convertTo8Bit ?
@@ -7550,7 +8679,9 @@ void dng_negative::ResizeTransparencyToMatchStage3 (dng_host &host,
 				{
 				fRawTransparencyMaskBitDepth = 8;
 				}
-			
+
+			fRawLossyCompressedTransparencyMask.Reset ();
+
 			}
 			
 		}
@@ -8086,6 +9217,38 @@ void dng_negative::AdjustSemanticMasksForProxy (dng_host &host,
 					dng_rect srcArea;
 
 					mask.CalcMaskSubArea (origin, srcArea);
+
+					// CR-4208475 U-M6: The declared whole-mask canvas is
+					// untrusted, and is allocated, zero-filled, and
+					// resampled here once per mask. Real masks are at or
+					// below the image's resolution, so bound the canvas to
+					// 16 times the original stage 3 pixel count (4 times per
+					// side), with a floor for tiny images. Fail the proxy
+					// conversion rather than misalign a valid mask.
+
+					const uint64 kCanvasToStage3Ratio = 16;
+
+					const uint64 kMinMaxCanvasPixels = uint64 (16) << 20;
+
+					const uint64 canvasPixels = (uint64) srcArea.W () *
+												(uint64) srcArea.H ();
+
+					const uint64 stage3Pixels =
+						(uint64) originalStage3Bounds.W () *
+						(uint64) originalStage3Bounds.H ();
+
+					// Saturate rather than overflow for huge stage 3 bounds.
+
+					const uint64 ratioPixels =
+						Min_uint64 (stage3Pixels,
+									UINT64_MAX / kCanvasToStage3Ratio) *
+						kCanvasToStage3Ratio;
+
+					if (canvasPixels > Max_uint64 (ratioPixels,
+												   kMinMaxCanvasPixels))
+						{
+						ThrowBadFormat ("Semantic mask canvas is too large");
+						}
 
 					const uint32 srcPixelType = mask.fMask->PixelType ();
 

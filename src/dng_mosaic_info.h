@@ -39,14 +39,19 @@ class dng_mosaic_info
 		dng_point fCFAPatternSize;
 
 		/// CFA pattern from CFAPattern tag in the \ref spec_tiff_ep "TIFF/EP specification."
+		/// Storage outside fCFAPatternSize is initialized but is not a sample.
 
-		uint8 fCFAPattern [kMaxCFAPattern] [kMaxCFAPattern];
+		uint8 fCFAPattern [kMaxCFAPattern] [kMaxCFAPattern] = {};
 		
 		/// Number of color planes in DNG input.
 
 		uint32 fColorPlanes;
+
+		// CR-4208475 U-L18: Initialized, like fCFAPattern; interpolation
+		// requires each plane color to match the pattern (see
+		// CheckPatternPlanes).
 		
-		uint8 fCFAPlaneColor [kMaxColorPlanes];
+		uint8 fCFAPlaneColor [kMaxColorPlanes] = {};
 		
 		/// Value of CFALayout tag in the \ref spec_dng "DNG 1.3 specification."
 		/// CFALayout describes the spatial layout of the CFA. The currently defined values are:
@@ -183,6 +188,13 @@ class dng_mosaic_info
 	protected:
 	
 		virtual bool IsSafeDownScale (const dng_point &downScale) const;
+
+		// CR-4208475 U-L18: Throws unless the pattern and plane counts are in
+		// range, every pattern sample is one of the color planes, and every
+		// color plane occurs in the pattern. Interpolation and DownScale
+		// search the pattern for each plane's color, so they check first.
+
+		void CheckPatternPlanes () const;
 
 		uint32 SizeForDownScale (const dng_point &downScale) const;
 		

@@ -18,6 +18,7 @@
 #include "dng_parse_utils.h"
 #include "dng_stream.h"
 #include "dng_tag_values.h"
+#include "dng_uncopyable.h"
 
 /*****************************************************************************/
 
@@ -548,6 +549,32 @@ void dng_inplace_opcode::Apply (dng_host &host,
 	
 	if (modifiedBounds.NotEmpty ())
 		{
+
+		// CR-4208475 U-M12: Release any data built by Prepare once the task
+		// is done, including when it fails or is cancelled.
+
+		class release_prepared_data: private dng_uncopyable
+			{
+
+			public:
+
+				explicit release_prepared_data (dng_inplace_opcode &opcode)
+					:	fOpcode (opcode)
+					{
+					}
+
+				~release_prepared_data ()
+					{
+					fOpcode.ReleasePreparedData ();
+					}
+
+			private:
+
+				dng_inplace_opcode &fOpcode;
+
+			};
+
+		release_prepared_data releaser (*this);
 
 		dng_inplace_opcode_task task (*this,
 									  negative,

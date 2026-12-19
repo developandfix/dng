@@ -152,7 +152,68 @@ dng_linearize_plane::dng_linearize_plane (dng_host &host,
 	real64 scale = 1.0 / minRange;
 	
 	fScale = (real32) scale;
-		
+
+	// CR-4209079 defense-in-depth: re-assert the black-level invariants
+	// that the loops below rely on. dng_ifd::IsValidDNG already enforces
+	// these for the main IFD parsed from a DNG file:
+	//	 - fBlackLevelDeltaHCount == fActiveArea.W () (dng_ifd.cpp:4584).
+	//	 - fBlackLevelDeltaVCount == fActiveArea.H () (dng_ifd.cpp:4601).
+	//	 - fBlackLevelRepeatRows / Cols are in [1, kMaxBlackPattern]
+	//	   (dng_ifd.cpp:4567 and at parse time dng_ifd.cpp:1622).
+	// Upstream / AOSP DNG SDK forks (which lack one or more of these
+	// upstream checks) are vulnerable to a heap OOB read past the
+	// fBlackDeltaH / fBlackDeltaV memory blocks when the active-area
+	// dimensions exceed the allocated delta-entry counts.
+	// This guard re-asserts the same invariants at the consumer so any
+	// caller that delivers inconsistent state (internal cr_sdk vendor
+	// readers via SetColumnBlacks / SetRowBlacks / SetActiveArea, future
+	// parser regressions, etc.) fails closed rather than walking past
+	// the delta block. Bounds enforced here use the actual LogicalSize ()
+	// of each block with a ">= width / height" check (strictly weaker
+	// than the parser's exact-equality), so no valid file is affected.
+	// ThrowBadFormat matches the failure mode already used at line 149
+	// for the WhiteLevel / BlackLevel range check.
+
+	if (info.fBlackDeltaH.Get ())
+		{
+
+		const uint32 entries =
+			info.fBlackDeltaH->LogicalSize () / (uint32) sizeof (real64);
+
+		if (entries < info.fActiveArea.W ())
+			{
+
+			ThrowBadFormat ();
+
+			}
+
+		}
+
+	if (info.fBlackDeltaV.Get ())
+		{
+
+		const uint32 entries =
+			info.fBlackDeltaV->LogicalSize () / (uint32) sizeof (real64);
+
+		if (entries < info.fActiveArea.H ())
+			{
+
+			ThrowBadFormat ();
+
+			}
+
+		}
+
+	if (info.fBlackLevelRepeatRows < 1 ||
+		info.fBlackLevelRepeatRows > kMaxBlackPattern ||
+		info.fBlackLevelRepeatCols < 1 ||
+		info.fBlackLevelRepeatCols > kMaxBlackPattern)
+		{
+
+		ThrowBadFormat ();
+
+		}
+
 	// Calculate two-dimensional black pattern, if any.
 	
 	if (info.fBlackDeltaH.Get ())
@@ -345,7 +406,7 @@ dng_linearize_plane::dng_linearize_plane (dng_host &host,
 				
 				// Apply linearization table, if any.
 				
-				if (lut)
+				if (lut && lutEntries)
 					{
 					
 					x = Min_uint32 (x, lutEntries - 1);
@@ -405,7 +466,7 @@ dng_linearize_plane::dng_linearize_plane (dng_host &host,
 				
 				// Apply linearization table, if any.
 				
-				if (lut)
+				if (lut && lutEntries)
 					{
 					
 					x = Min_uint32 (x, lutEntries - 1);
@@ -459,6 +520,12 @@ void dng_linearize_plane::Process (const dng_rect &srcTile)
 	// Process tile.
 	
 	dng_rect dstTile = srcTile - fActiveArea.TL ();
+
+	DNG_REQUIRE ((fSrcImage.Bounds () & srcTile) == srcTile,
+				 "Invalid srcTile in dng_linearize_plane::Process");
+		
+	DNG_REQUIRE ((fDstImage.Bounds () & dstTile) == dstTile,
+				 "Invalid dstTile in dng_linearize_plane::Process");
 		
 	dng_const_tile_buffer srcBuffer (fSrcImage, srcTile);
 	dng_dirty_tile_buffer dstBuffer (fDstImage, dstTile);
@@ -668,7 +735,13 @@ void dng_linearize_plane::Process (const dng_rect &srcTile)
 			
 			const int32 *lut = fScale_buffer->Buffer_int32 ();
 			
-			int32 b1 = 0;
+			// CR-4209661 T-M6: Each LUT and black table entry fits in
+			// int32, but their combination (lut - b1 - b2, plus the
+			// rounding bias) can overflow int32 for extreme file-supplied
+			// black level deltas. Accumulate in int64. After the 8-bit
+			// shift, the result is within +/- 2^25 and fits in int32.
+
+			int64 b1 = 0;
 			
 			if (fBlack_1D_rows)
 				{
@@ -705,7 +778,7 @@ void dng_linearize_plane::Process (const dng_rect &srcTile)
 				for (uint32 j = 0; j < count; j++)
 					{
 					
-					int32 x = lut [*srcPtr] - b1;
+					int64 x = (int64) lut [*srcPtr] - b1;
 					
 					if (b2_count)
 						{
@@ -721,7 +794,7 @@ void dng_linearize_plane::Process (const dng_rect &srcTile)
 						
 					x >>= 8;
 						
-					*dstPtr = Pin_uint16 (x);
+					*dstPtr = Pin_uint16 ((int32) x);
 					
 					srcPtr += sStep;
 					dstPtr += dStep;
@@ -738,7 +811,7 @@ void dng_linearize_plane::Process (const dng_rect &srcTile)
 				for (uint32 j = 0; j < count; j++)
 					{
 					
-					int32 x = lut [*srcPtr] - b1;
+					int64 x = (int64) lut [*srcPtr] - b1;
 					
 					if (b2_count)
 						{
@@ -754,7 +827,7 @@ void dng_linearize_plane::Process (const dng_rect &srcTile)
 						
 					x >>= 8;
 						
-					*dstPtr = Pin_uint16 (x);
+					*dstPtr = Pin_uint16 ((int32) x);
 					
 					srcPtr += sStep;
 					dstPtr += dStep;
@@ -1012,7 +1085,12 @@ dng_linearize_image::dng_linearize_image (dng_host &host,
 	,	fActiveArea (info.fActiveArea)
 	
 	{
-	
+
+	if (srcImage.Planes () > kMaxColorPlanes)
+		{
+		ThrowBadFormat ();
+		}
+
 	// Build linearization table for each plane.
 	
 	for (uint32 plane = 0; plane < srcImage.Planes (); plane++)
@@ -1338,7 +1416,19 @@ void dng_linearization_info::PostParse (dng_host & /* host */,
 
 real64 dng_linearization_info::MaxBlackLevel (uint32 plane) const
 	{
-	
+
+	// CR-4208475 S-L10: this public query must validate every fixed-array
+	// dimension independently of parsing and Linearize.
+
+	DNG_REQUIRE (plane < kMaxColorPlanes,
+				 "Invalid black-level plane");
+
+	DNG_REQUIRE (fBlackLevelRepeatRows >= 1 &&
+				 fBlackLevelRepeatRows <= kMaxBlackPattern &&
+				 fBlackLevelRepeatCols >= 1 &&
+				 fBlackLevelRepeatCols <= kMaxBlackPattern,
+				 "Invalid black-level repeat dimensions");
+
 	uint32 j;
 	uint32 k;
 	
@@ -1452,7 +1542,53 @@ real64 dng_linearization_info::MaxBlackLevel (uint32 plane) const
 	return maxBlack;
 		
 	}
-				
+
+/*****************************************************************************/
+
+uint16 dng_linearization_info::Stage3BlackLevel (dng_negative &negative,
+												 uint32 numPlanes) const
+	{
+
+	DNG_REQUIRE (numPlanes >= 1 &&
+				 numPlanes <= kMaxColorPlanes,
+				 "Invalid black-level plane count");
+
+	real64 zeroFract = 0.0;
+
+	for (uint32 plane = 0; plane < numPlanes; plane++)
+		{
+
+		real64 maxBlackLevel = MaxBlackLevel (plane);
+		real64	  whiteLevel = fWhiteLevel [plane];
+
+		if (maxBlackLevel > 0.0 && maxBlackLevel < whiteLevel)
+			{
+
+			zeroFract = Max_real64 (zeroFract, maxBlackLevel / whiteLevel);
+
+			}
+
+		}
+
+	zeroFract = Min_real64 (zeroFract, kMaxStage3BlackLevelNormalized);
+
+	uint16 dstBlackLevel = (uint16) Round_uint32 (65535.0 * zeroFract);
+
+	if (negative.GetMosaicInfo ())
+		{
+
+		// If we have a mosaic image that supports non-zero black levels,
+		// enforce a minimum black level to give the demosaic algorithms
+		// some "footroom".
+
+		dstBlackLevel = (uint16) Max_uint32 (dstBlackLevel, 0x0404);
+
+		}
+	
+	return dstBlackLevel;
+
+	}
+
 /*****************************************************************************/
 
 void dng_linearization_info::Linearize (dng_host &host,
@@ -1461,6 +1597,26 @@ void dng_linearization_info::Linearize (dng_host &host,
 										dng_image &dstImage)
 	{
 
+	if (srcImage.Planes () > kMaxColorPlanes)
+		{
+		ThrowBadFormat ();
+		}
+
+	// CR-4209661 T-H4: The processor below writes only destination pixels
+	// that map from the ActiveArea's overlap with the source image. Stage
+	// 1 can shrink after the ActiveArea was parsed (e.g., a TrimBounds
+	// opcode in OpcodeList1), which would leave the rest of a non-zeroed
+	// destination unwritten. Require the ActiveArea to lie fully inside
+	// the source and to match the destination size, so every destination
+	// pixel is produced.
+
+	if (fActiveArea.IsEmpty ()							  ||
+		(fActiveArea & srcImage.Bounds ()) != fActiveArea ||
+		dstImage.Bounds ().Size () != fActiveArea.Size ())
+		{
+		ThrowBadFormat ();
+		}
+
 	bool allowPreserveBlackLevels = negative.SupportsPreservedBlackLevels (host);
 
 	if (allowPreserveBlackLevels &&
@@ -1468,37 +1624,8 @@ void dng_linearization_info::Linearize (dng_host &host,
 		dstImage.PixelType () == ttShort)
 		{
 		
-		real64 zeroFract = 0.0;
-		
-		for (uint32 plane = 0; plane < srcImage.Planes (); plane++)
-			{
-			
-			real64 maxBlackLevel = MaxBlackLevel (plane);
-			real64	  whiteLevel = fWhiteLevel	 [plane];
-			
-			if (maxBlackLevel > 0.0 && maxBlackLevel < whiteLevel)
-				{
-				
-				zeroFract = Max_real64 (zeroFract, maxBlackLevel / whiteLevel);
-				
-				}
-			
-			}
-
-		zeroFract = Min_real64 (zeroFract, kMaxStage3BlackLevelNormalized);
-		
-		uint16 dstBlackLevel = (uint16) Round_uint32 (65535.0 * zeroFract);
-		
-		if (negative.GetMosaicInfo ())
-			{
-			
-			// If we have a mosaic image that supports non-zero black levels,
-			// enforce a minimum black level to give the demosaic algorithms
-			// some "footroom".
-			
-			dstBlackLevel = (uint16) Max_uint32 (dstBlackLevel, 0x0404);
-			
-			}
+		uint16 dstBlackLevel = Stage3BlackLevel (negative,
+												 srcImage.Planes ());
 			
 		negative.SetStage3BlackLevel (dstBlackLevel);
 		
@@ -1512,9 +1639,11 @@ void dng_linearization_info::Linearize (dng_host &host,
 								   forceClipBlackLevel,
 								   srcImage,
 								   dstImage);
-								   
+
+	dng_rect overlap = fActiveArea & srcImage.Bounds ();
+
 	host.PerformAreaTask (processor,
-						  fActiveArea);
+						  overlap);
 						
 	}
 				
@@ -1524,7 +1653,12 @@ dng_urational dng_linearization_info::BlackLevel (uint32 row,
 												  uint32 col,
 												  uint32 plane) const
 	{
-	
+
+	DNG_REQUIRE (row < kMaxBlackPattern &&
+				 col < kMaxBlackPattern &&
+				 plane < kMaxColorPlanes,
+				 "Invalid black-level index");
+
 	dng_urational r;
 	
 	r.Set_real64 (fBlackLevel [row] [col] [plane], fBlackDenom);

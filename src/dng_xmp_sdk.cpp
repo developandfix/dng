@@ -16,6 +16,7 @@
 #include "dng_host.h"
 #include "dng_local_string.h"
 #include "dng_memory.h"
+#include "dng_mutex.h"
 #include "dng_string.h"
 #include "dng_string_list.h"
 #include "dng_utils.h"
@@ -43,11 +44,7 @@
 
 #define XMP_INCLUDE_XMPFILES qDNGXMPFiles
 
-//#define XMP_StaticBuild 1
-
-#if qiPhone
-#undef UNIX_ENV
-#endif
+#define XMP_StaticBuild 1
 
 #include "XMP.incl_cpp"
 
@@ -60,6 +57,7 @@ const char *XMP_NS_PHOTOSHOP  = "http://ns.adobe.com/photoshop/1.0/";
 const char *XMP_NS_XAP		  = "http://ns.adobe.com/xap/1.0/";
 const char *XMP_NS_XAP_RIGHTS = "http://ns.adobe.com/xap/1.0/rights/";
 const char *XMP_NS_DC		  = "http://purl.org/dc/elements/1.1/";
+const char *XMP_NS_DC_TERMS	  = "http://purl.org/dc/terms/";
 const char *XMP_NS_XMP_NOTE	  = "http://ns.adobe.com/xmp/note/";
 const char *XMP_NS_MM		  = "http://ns.adobe.com/xap/1.0/mm/";
 
@@ -67,6 +65,11 @@ const char *XMP_NS_CRS		  = "http://ns.adobe.com/camera-raw-settings/1.0/";
 const char *XMP_NS_CRSS		  = "http://ns.adobe.com/camera-raw-saved-settings/1.0/";
 const char *XMP_NS_CRD		  = "http://ns.adobe.com/camera-raw-defaults/1.0/";
 const char *XMP_NS_CRLCP	  = "http://ns.adobe.com/camera-raw-embedded-lens-profile/1.0/";
+const char *XMP_NS_CRGI		  = "http://ns.adobe.com/camera-raw-group-info/1.0/";
+const char *XMP_NS_CRVC		  = "http://ns.adobe.com/camera-raw-virtual-copy/1.0/";
+const char *XMP_NS_CRCO		  = "http://ns.adobe.com/camera-raw-custom-order/1.0/";
+
+const char *XMP_NS_VFS        = "http://ns.adobe.com/video-foundation-settings/1.0/";
 
 const char *XMP_NS_LR		  = "http://ns.adobe.com/lightroom/1.0/";
 
@@ -76,6 +79,8 @@ const char *XMP_NS_AUX		  = "http://ns.adobe.com/exif/1.0/aux/";
 
 const char *XMP_NS_IPTC		  = "http://iptc.org/std/Iptc4xmpCore/1.0/xmlns/";
 const char *XMP_NS_IPTC_EXT	  = "http://iptc.org/std/Iptc4xmpExt/2008-02-29/";
+
+const char *XMP_NS_PLUS 	  = "http://ns.useplus.org/ldf/xmp/1.0/";
 
 const char *XMP_NS_CRX		  = "http://ns.adobe.com/lightroom-settings-experimental/1.0/";
 
@@ -185,6 +190,49 @@ dng_xmp_private::dng_xmp_private (const dng_xmp_private &xmp)
 		
 /*****************************************************************************/
 
+// CR-4208475 Q-M4: Serialize process-wide XMP lifecycle changes and prevent
+// termination while an SDK wrapper owns live XMP metadata.
+
+typedef std::lock_guard<std::recursive_mutex> dng_xmp_lifecycle_lock;
+
+static std::recursive_mutex gXMPLifecycleMutex;
+static bool gInitializedXMP = false;
+static uint32 gXMPMetaCount = 0;
+
+/*****************************************************************************/
+
+// CR-4208475 U-L1: Looking up an array item resolves the array's full path,
+// searching all of its siblings, so reading or appending N items in place
+// costs N times the size of the containing schema. Callers instead work on
+// a copy of just the one property, where each lookup is constant time,
+// with the same results. This copies the property at ns/path into the empty
+// temp object, returning false if the toolkit cannot (e.g., if it does not
+// exist); callers then work in place, as before.
+
+static bool CopyPropertyTree (const SXMPMeta &source,
+							  SXMPMeta &temp,
+							  const char *ns,
+							  const char *path)
+	{
+
+	try
+		{
+
+		SXMPUtils::DuplicateSubtree (source, &temp, ns, path);
+
+		return true;
+
+		}
+
+	catch (XMP_Error &)
+		{
+		return false;
+		}
+
+	}
+
+/*****************************************************************************/
+
 dng_xmp_sdk::dng_xmp_sdk ()
 
 	:	fPrivate (NULL)
@@ -197,7 +245,7 @@ dng_xmp_sdk::dng_xmp_sdk ()
 		{
 		ThrowMemoryFull ();
 		}
-			
+
 	}
 		
 /*****************************************************************************/
@@ -207,12 +255,19 @@ dng_xmp_sdk::dng_xmp_sdk (const dng_xmp_sdk &sdk)
 	:	fPrivate (NULL)
 	
 	{
-	
+
+	dng_xmp_lifecycle_lock lock (gXMPLifecycleMutex);
+
 	fPrivate = new dng_xmp_private (*sdk.fPrivate);
 	
 	if (!fPrivate)
 		{
 		ThrowMemoryFull ();
+		}
+
+	if (fPrivate->fMeta)
+		{
+		gXMPMetaCount++;
 		}
 	
 	}
@@ -221,9 +276,18 @@ dng_xmp_sdk::dng_xmp_sdk (const dng_xmp_sdk &sdk)
 
 dng_xmp_sdk::~dng_xmp_sdk ()
 	{
+
+	dng_xmp_lifecycle_lock lock (gXMPLifecycleMutex);
 	
 	if (fPrivate)
 		{
+
+		if (fPrivate->fMeta)
+			{
+			DNG_REQUIRE (gXMPMetaCount > 0, "Invalid XMP metadata count");
+			gXMPMetaCount--;
+			}
+
 		delete fPrivate;
 		}
 	
@@ -231,13 +295,11 @@ dng_xmp_sdk::~dng_xmp_sdk ()
 
 /*****************************************************************************/
 
-static bool gInitializedXMP = false;
-
-/*****************************************************************************/
-
 void dng_xmp_sdk::InitializeSDK (dng_xmp_namespace * extraNamespaces,
 								 const char *software)
 	{
+
+	dng_xmp_lifecycle_lock lock (gXMPLifecycleMutex);
 	
 	if (!gInitializedXMP)
 		{
@@ -297,6 +359,54 @@ void dng_xmp_sdk::InitializeSDK (dng_xmp_namespace * extraNamespaces,
 				
 				SXMPMeta::RegisterNamespace (XMP_NS_CRLCP,
 											 "crlcp",
+											 &ss);
+				
+				}
+
+			// Register Camera Raw group information namespace.
+
+				{
+
+				TXMP_STRING_TYPE ss ("");
+
+				SXMPMeta::RegisterNamespace (XMP_NS_CRGI,
+											 "crgi",
+											 &ss);
+
+				}
+
+			// Register Camera Raw virtual-copy namespace.
+
+				{
+
+				TXMP_STRING_TYPE ss ("");
+
+				SXMPMeta::RegisterNamespace (XMP_NS_CRVC,
+											 "crvc",
+											 &ss);
+
+				}
+
+			// Register Camera Raw custom-order namespace.
+
+				{
+
+				TXMP_STRING_TYPE ss ("");
+
+				SXMPMeta::RegisterNamespace (XMP_NS_CRCO,
+											 "crco",
+											 &ss);
+
+				}
+				
+			// Register VideoFoundation namespace
+			
+				{
+				
+				TXMP_STRING_TYPE ss ("");
+				
+				SXMPMeta::RegisterNamespace (XMP_NS_VFS,
+											 "vfs",
 											 &ss);
 				
 				}
@@ -420,7 +530,23 @@ void dng_xmp_sdk::InitializeSDK (dng_xmp_namespace * extraNamespaces,
 											 &ss);
 				
 				}
+
+			// Note: IPTC EXT and plus namespaces already registered by the
+			// XMP SDK.
 			
+			// Register DC_TERMS namespace
+			// NOTE: Someday this may appear in a new XMP library drop and obviate the need to do it here?
+
+				{
+
+				TXMP_STRING_TYPE ss ("");
+
+				SXMPMeta::RegisterNamespace (XMP_NS_DC_TERMS,
+											 "dcterms",
+											 &ss);
+
+				}
+
 			// Register extra namespaces.
 			
 			if (extraNamespaces != NULL)
@@ -481,21 +607,45 @@ void dng_xmp_sdk::InitializeSDK (dng_xmp_namespace * extraNamespaces,
 
 void dng_xmp_sdk::TerminateSDK ()
 	{
+
+	dng_xmp_lifecycle_lock lock (gXMPLifecycleMutex);
 	
 	if (gInitializedXMP)
 		{
-		
+
+		// CR-4210035: Never throw from here. TerminateSDK runs during process
+		// shutdown from a noexcept destructor chain (cr_sdk_terminate ->
+		// ~cr_initialize_terminate_ptr), so any exception that escapes becomes
+		// std::terminate/abort. A host app may still own live objects (an open
+		// cr_context and its cr_negative) that hold XMP metadata when it tears
+		// down cr_sdk, so a nonzero count is an expected shutdown state, not a
+		// programming error. Tearing the toolkit down while wrappers are still
+		// live could also leave those wrappers pointing at a destroyed toolkit,
+		// so we refuse the teardown and leave the toolkit initialized. We
+		// assert in debug so genuine leaks are still caught by cr_validate, but
+		// we never throw.
+
+		if (gXMPMetaCount != 0)
+			{
+
+			DNG_ASSERT (gXMPMetaCount == 0,
+						"XMP termination with active metadata");
+
+			return;
+
+			}
+
 		try
 			{
-			
+
 			#if qDNGXMPFiles
-			
+
 			SXMPFiles::Terminate ();
-			
+
 			#endif
-		
+
 			SXMPMeta::Terminate ();
-		
+
 			}
 			
 		catch (...)
@@ -529,6 +679,8 @@ bool dng_xmp_sdk::HasMeta () const
 
 void dng_xmp_sdk::ClearMeta ()
 	{
+
+	dng_xmp_lifecycle_lock lock (gXMPLifecycleMutex);
 	
 	if (HasMeta ())
 		{
@@ -536,6 +688,10 @@ void dng_xmp_sdk::ClearMeta ()
 		delete fPrivate->fMeta;
 		
 		fPrivate->fMeta = NULL;
+
+		DNG_REQUIRE (gXMPMetaCount > 0, "Invalid XMP metadata count");
+
+		gXMPMetaCount--;
 	
 		}
 		
@@ -545,6 +701,8 @@ void dng_xmp_sdk::ClearMeta ()
 
 void dng_xmp_sdk::MakeMeta ()
 	{
+
+	dng_xmp_lifecycle_lock lock (gXMPLifecycleMutex);
 	
 	ClearMeta ();
 	
@@ -561,6 +719,8 @@ void dng_xmp_sdk::MakeMeta ()
 			ThrowMemoryFull ();
 			
 			}
+
+		gXMPMetaCount++;
 		
 		}
 	
@@ -1068,16 +1228,26 @@ void dng_xmp_sdk::ValidateStringList (const char *ns,
 		
 		try
 			{
+
+			// CR-4208475 U-L1: Read the items from a copy of the property.
+
+			SXMPMeta temp;
+
+			const SXMPMeta &meta = CopyPropertyTree (*fPrivate->fMeta,
+													 temp,
+													 ns,
+													 path) ? temp
+														   : *fPrivate->fMeta;
 			
 			XMP_Index index = 1;
 		
 			TXMP_STRING_TYPE ss ("");
 			
-			while (fPrivate->fMeta->GetArrayItem (ns,
-												  path,
-												  index++,
-												  &ss,
-												  NULL))
+			while (meta.GetArrayItem (ns,
+									  path,
+									  index++,
+									  &ss,
+									  NULL))
 				{
 								
 				}
@@ -1119,16 +1289,26 @@ bool dng_xmp_sdk::GetStringList (const char *ns,
 		
 		try
 			{
+
+			// CR-4208475 U-L1: Read the items from a copy of the property.
+
+			SXMPMeta temp;
+
+			const SXMPMeta &meta = CopyPropertyTree (*fPrivate->fMeta,
+													 temp,
+													 ns,
+													 path) ? temp
+														   : *fPrivate->fMeta;
 			
 			XMP_Index index = 1;
 		
 			TXMP_STRING_TYPE ss ("");
 			
-			while (fPrivate->fMeta->GetArrayItem (ns,
-												  path,
-												  index++,
-												  &ss,
-												  NULL))
+			while (meta.GetArrayItem (ns,
+									  path,
+									  index++,
+									  &ss,
+									  NULL))
 				{
 				
 				if ((list.Count () & 0x3FF) == 0)
@@ -1255,6 +1435,17 @@ bool dng_xmp_sdk::GetLocalString (const char *ns,
 			if (count > 1)
 				{
 
+				// CR-4208475 U-L1: Read the items from a copy of the
+				// property.
+
+				SXMPMeta temp;
+
+				const SXMPMeta &meta = CopyPropertyTree (*fPrivate->fMeta,
+														 temp,
+														 ns,
+														 path) ? temp
+															   : *fPrivate->fMeta;
+
 				for (int32 index = 1; index <= count; index++)
 					{
 
@@ -1267,12 +1458,12 @@ bool dng_xmp_sdk::GetLocalString (const char *ns,
 
 					TXMP_STRING_TYPE langS ("");
 
-					if (fPrivate->fMeta->GetQualifier (ns,
-													   arrayItemPath.Get (),
-													   kXMP_NS_XML,
-													   "lang",
-													   &langS,
-													   NULL))
+					if (meta.GetQualifier (ns,
+										   arrayItemPath.Get (),
+										   kXMP_NS_XML,
+										   "lang",
+										   &langS,
+										   NULL))
 						{
 
 						dng_string language;
@@ -1287,10 +1478,10 @@ bool dng_xmp_sdk::GetLocalString (const char *ns,
 
 						TXMP_STRING_TYPE tranS ("");
 			
-						if (fPrivate->fMeta->GetProperty (ns,
-														  arrayItemPath.Get (),
-														  &tranS,
-														  NULL))
+						if (meta.GetProperty (ns,
+											  arrayItemPath.Get (),
+											  &tranS,
+											  NULL))
 							{
 
 							dng_string translation;
@@ -1438,6 +1629,62 @@ void dng_xmp_sdk::SetStringList (const char *ns,
 		{
 		
 		NeedMeta ();
+
+		const XMP_OptionBits arrayOptions = isBag ? kXMP_PropValueIsArray
+												  : kXMP_PropArrayIsOrdered;
+
+		// CR-4208475 U-L1: Build the array in a temporary object holding only
+		// this property, where each append is constant time, then copy it
+		// into place once. If the toolkit cannot do that, append in place
+		// as before.
+
+		bool copied = false;
+
+		try
+			{
+
+			SXMPMeta temp;
+
+			for (uint32 index = 0; index < list.Count (); index++)
+				{
+
+				dng_string s (list [index]);
+
+				s.SetLineEndings ('\n');
+
+				s.StripLowASCII ();
+
+				temp.AppendArrayItem (ns,
+									  path,
+									  arrayOptions,
+									  s.Get ());
+
+				}
+
+			SXMPUtils::DuplicateSubtree (temp,
+										 fPrivate->fMeta,
+										 ns,
+										 path);
+
+			copied = true;
+
+			}
+
+		catch (std::bad_alloc &)
+			{
+			ThrowMemoryFull ();
+			}
+
+		catch (XMP_Error &)
+			{
+			}
+
+		if (copied)
+			{
+			return;
+			}
+
+		Remove (ns, path);
 		
 		for (uint32 index = 0; index < list.Count (); index++)
 			{
@@ -1453,8 +1700,7 @@ void dng_xmp_sdk::SetStringList (const char *ns,
 				
 				fPrivate->fMeta->AppendArrayItem (ns,
 												  path,
-												  isBag ? kXMP_PropValueIsArray
-														: kXMP_PropArrayIsOrdered,
+												  arrayOptions,
 												  s.Get ());
 				
 				}

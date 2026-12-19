@@ -11,6 +11,8 @@
 #include "dng_date_time.h"
 #include "dng_globals.h"
 #include "dng_ifd.h"
+#include "dng_safe_arithmetic.h"
+#include "dng_sdk_limits.h"
 #include "dng_tag_codes.h"
 #include "dng_tag_types.h"
 #include "dng_tag_values.h"
@@ -109,6 +111,7 @@ const char * LookupParentCode (uint32 parentCode)
 		{	tcHEIC,						"HEIC"							},
 		{	tcJXL,						"JXL"							},
 		{	tcAVIF,						"AVIF"							},
+		{	tcEXR,						"EXR"							},
 		{	tcAppleMakerNote,			"Apple MakerNote"				},
 		};
 
@@ -435,6 +438,7 @@ const char * LookupTagCode (uint32 parentCode,
 		{	tcEnhanceParams,					"EnhanceParams"					},
 		{	tcProfileGainTableMap,				"ProfileGainTableMap"			},
 		{	tcProfileGainTableMap2,				"ProfileGainTableMap2"			},
+		{	tcC2PAManifest,						"C2PAManifest"					},
 		{	tcRGBTablesDraft,					"RGBTablesDraft"				},
 		{	tcRGBTables,						"RGBTables"						},
 		{	tcBigTableDigests,					"BigTableDigests"				},
@@ -2328,8 +2332,15 @@ void DumpTagValues (dng_stream &stream,
 		default:
 			{
 			
-			uint32 tagSize = tagCount * TagTypeSize (tagType);
-			
+			// CR-4208475 M-L9: Diagnostic dump previously multiplied
+			// tagCount by TagTypeSize as a raw uint32. A pathological
+			// IFD entry could wrap the product, causing tagSize to
+			// understate the bytes DumpHexAscii subsequently consumed
+			// from the stream. Use SafeUint32Mult so the dumper throws
+			// cleanly instead.
+
+			uint32 tagSize = SafeUint32Mult (tagCount, TagTypeSize (tagType));
+
 			if (tagCount == 1 && (tagType == ttByte ||
 								  tagType == ttUndefined))
 				{
@@ -2455,7 +2466,7 @@ void DumpFingerprint (const dng_fingerprint &p)
 	
 	for (uint32 j = 0; j < 16; j++)
 		{
-		printf ("%02x", p.data [j]);
+		printf ("%02x", p.Data () [j]);
 		}
 
 	printf (">");
@@ -2894,6 +2905,16 @@ void ParseStringTag (dng_stream &stream,
 		
 		return;
 		
+		}
+
+	// CR-4208475 A1-11: Check that the stream holds the string before
+	// allocating its buffer, so a huge count cannot force a large
+	// allocation. This is the same end-of-file test the read makes.
+
+	if (stream.Position () > stream.Length () ||
+		tagCount > stream.Length () - stream.Position ())
+		{
+		ThrowEndOfFile ();
 		}
 	
 	dng_memory_data temp_buffer (tagCount + 1);
@@ -3475,13 +3496,16 @@ bool ParseVectorTag (dng_stream &stream,
 							
 /*****************************************************************************/
 
-bool ParseDateTimeTag (dng_stream &stream,
-					   uint32 parentCode,
-					   uint32 tagCode,
-					   uint32 tagType,
-					   uint32 tagCount,
-					   dng_date_time &dt)
+static bool ParseDateTimeTagData (dng_stream &stream,
+							  uint32 parentCode,
+							  uint32 tagCode,
+							  uint32 tagType,
+							  uint32 tagCount,
+							  dng_date_time &dt,
+							  bool &dateOnly)
 	{
+
+	dateOnly = false;
 	
 	if (!CheckTagType (parentCode, tagCode, tagType, ttAscii))
 		{
@@ -3506,10 +3530,28 @@ bool ParseDateTimeTag (dng_stream &stream,
 	
 	s [20] = 0;
 	
-	// See if this is a valid date/time string.
+	// CR-4210188: Keep blank EXIF time fields distinct from a genuine midnight.
+	// dng_date_time parses blanks as zero, so capture this semantic before the
+	// numeric representation loses it.
 	
 	if (dt.Parse (s))
 		{
+
+		const uint32 timeFieldOffsets [] = {11, 12, 14, 15, 17, 18};
+
+		dateOnly = true;
+
+		for (uint32 offset : timeFieldOffsets)
+			{
+
+			if (s [offset] != ' ')
+				{
+				dateOnly = false;
+				break;
+				}
+
+			}
+
 		return true;
 		}
 
@@ -3558,5 +3600,115 @@ bool ParseDateTimeTag (dng_stream &stream,
 	return false;
 	
 	}
+
+/*****************************************************************************/
+
+bool ParseDateTimeTag (dng_stream &stream,
+					   uint32 parentCode,
+					   uint32 tagCode,
+					   uint32 tagType,
+					   uint32 tagCount,
+					   dng_date_time &dt)
+	{
+
+	bool dateOnly = false;
+
+	return ParseDateTimeTagData (stream,
+							 parentCode,
+							 tagCode,
+							 tagType,
+							 tagCount,
+							 dt,
+							 dateOnly);
+
+	}
+
+/*****************************************************************************/
+
+bool ParseDateTimeTag (dng_stream &stream,
+					   uint32 parentCode,
+					   uint32 tagCode,
+					   uint32 tagType,
+					   uint32 tagCount,
+					   dng_date_time_info &info)
+	{
+
+	dng_date_time dt;
+	bool dateOnly = false;
+
+	if (!ParseDateTimeTagData (stream,
+							  parentCode,
+							  tagCode,
+							  tagType,
+							  tagCount,
+							  dt,
+							  dateOnly))
+		return false;
+
+	info.Clear ();
+
+	if (!dt.IsValid ())
+		return true;
+
+	if (dateOnly)
+		{
+
+		char date [11];
+
+		snprintf (date,
+				  sizeof (date),
+				  "%04u-%02u-%02u",
+				  (unsigned) dt.fYear,
+				  (unsigned) dt.fMonth,
+				  (unsigned) dt.fDay);
+
+		info.Decode_ISO_8601 (date);
+
+		}
+
+	else
+		{
+		info.SetDateTime (dt);
+		}
+
+	return true;
+
+	}
 							
+/*****************************************************************************/
+
+bool dng_tag_payload_budget::Consume (uint64 streamLength,
+									  uint64 tagDataSize)
+	{
+
+	// limit = streamLength * factor + allowance, saturating on overflow,
+	// and never smaller than any limit computed before.
+
+	const uint64 kMaxUint64 = ~uint64 (0);
+
+	uint64 limit = kMaxUint64;
+
+	if (streamLength <= (kMaxUint64 - kTagPayloadBudgetAllowance) /
+						kTagPayloadBudgetLengthFactor)
+		{
+
+		limit = streamLength * kTagPayloadBudgetLengthFactor +
+				kTagPayloadBudgetAllowance;
+
+		}
+
+	fLimit = Max_uint64 (fLimit, limit);
+
+	if (tagDataSize > fLimit ||
+		fBytes > fLimit - tagDataSize)
+		{
+		return false;
+		}
+
+	fBytes += tagDataSize;
+
+	return true;
+
+	}
+
 /*****************************************************************************/

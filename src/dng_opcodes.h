@@ -526,6 +526,15 @@ class dng_inplace_opcode: public dng_opcode
 								  const dng_rect &dstArea,
 								  const dng_rect &imageBounds) = 0;
 
+		/// CR-4208475 U-M12: Releases any data built by Prepare. Called once
+		/// the opcode has been applied, or its application abandoned, by
+		/// every consumer that calls Prepare; Prepare may be called again
+		/// later. The default does nothing.
+
+		virtual void ReleasePreparedData ()
+			{
+			}
+
 		virtual void Apply (dng_host &host,
 							dng_negative &negative,
 							AutoPtr<dng_image> &image);

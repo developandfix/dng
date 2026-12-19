@@ -195,7 +195,8 @@ namespace
 	void init_thread_TLS()
 	{
 		thread_wait_sema_TLS_index = ::TlsAlloc();
-		thread_wait_sema_inited = true;
+		thread_wait_sema_inited =
+			(thread_wait_sema_TLS_index != TLS_OUT_OF_INDEXES);
 	}
 
 	void finalize_thread_TLS()
@@ -219,11 +220,26 @@ namespace
 	{
 		dng_pthread_once(&once_thread_TLS, init_thread_TLS);
 
+		if (!thread_wait_sema_inited)
+			{
+			return NULL;
+			}
+
 		HANDLE semaphore = ::TlsGetValue(thread_wait_sema_TLS_index);
 		if (semaphore == NULL)
 		{
 			semaphore = ::CreateSemaphore(NULL, 0, 1, NULL);
-			::TlsSetValue(thread_wait_sema_TLS_index, semaphore);
+
+			if (semaphore == NULL)
+				{
+				return NULL;
+				}
+
+			if (!::TlsSetValue(thread_wait_sema_TLS_index, semaphore))
+				{
+				::CloseHandle(semaphore);
+				return NULL;
+				}
 		}
 
 		return semaphore;
@@ -243,10 +259,54 @@ namespace
 		}
 	}
 
+	// CR-4208475 Q-M3 / CR-4209661: A wait on this thread's semaphore failed,
+	// but a lock owner had already granted this thread the lock and
+	// signaled the semaphore. Consume that signal so a later wait on the
+	// same semaphore cannot return early. If it cannot be consumed, retire
+	// the thread's semaphore so a fresh one is created on next use.
+
+	void ConsumeGrantSignal(HANDLE semaphore)
+	{
+		if (::WaitForSingleObject(semaphore, 0) != WAIT_OBJECT_0)
+			FreeThreadSemaphore();
+	}
+
 	struct trampoline_args
 	{
 		void *(*func)(void *);
 		void *arg;
+	};
+
+	struct ScopedThreadHandle
+	{
+		HANDLE handle;
+
+		explicit ScopedThreadHandle(HANDLE arg = NULL) : handle(arg)
+		{
+		}
+
+		~ScopedThreadHandle()
+		{
+			if (handle != NULL)
+			{
+			#if qWinRT
+				::WinRT_CloseThreadHandle(handle);
+			#else
+				::CloseHandle(handle);
+			#endif
+			}
+		}
+
+		HANDLE Release()
+		{
+			HANDLE result = handle;
+			handle = NULL;
+			return result;
+		}
+
+	private:
+		ScopedThreadHandle &operator=(const ScopedThreadHandle &);
+		ScopedThreadHandle(const ScopedThreadHandle &);
 	};
 
 	// This trampoline takes care of the return type being different
@@ -373,13 +433,23 @@ int dng_pthread_create(dng_pthread_t *thread, const pthread_attr_t *attrs, void 
 				return -1; // ENOMEM
 			(void) args.Release();
 
+			// CR-4208475 O-L5: Keep the OS handle owned locally until the
+			// map insertion succeeds. If insert throws, the handle is
+			// closed by ScopedThreadHandle instead of leaking.
+			ScopedThreadHandle threadHandle((HANDLE)result);
+
 			std::pair<DWORD, std::pair<HANDLE, void **> > newMapEntry(threadID,
-																	 std::pair<HANDLE, void **>((HANDLE)result, resultHolder.Get ()));
+																	 std::pair<HANDLE, void **>(threadHandle.handle, resultHolder.Get ()));
 			std::pair<ThreadMapType::iterator, bool> insertion = primaryHandleMap.insert(newMapEntry);
 			(void) insertion;
 
 			// If there is a handle open on the thread, its ID should not be reused so assert that an insertion was made.
 			DNG_ASSERT(insertion.second, "pthread emulation logic error");
+
+			if (!insertion.second)
+				return -1;
+
+			(void) threadHandle.Release();
 		}
 
 
@@ -636,6 +706,12 @@ static int cond_wait_internal(dng_pthread_cond_t *cond, dng_pthread_mutex_t *mut
 	HANDLE semaphore = GetThreadSemaphore();
 	int my_generation; // The broadcast generation this waiter is in
 
+	// CR-4208475 Q-M3: Never enqueue a stack waiter without a valid,
+	// thread-owned semaphore.
+
+	if (semaphore == NULL)
+		return ERROR_NOT_ENOUGH_MEMORY;
+
 	{
 		this_wait.next = NULL;
 		this_wait.semaphore = semaphore;
@@ -660,13 +736,12 @@ static int cond_wait_internal(dng_pthread_cond_t *cond, dng_pthread_mutex_t *mut
 	real_mutex.Unlock();
 
 	DWORD result = ::WaitForSingleObject(semaphore, timeout_milliseconds);
+	DWORD wait_error = (result == WAIT_FAILED) ? ::GetLastError() : ERROR_SUCCESS;
 
-	if (result == WAIT_TIMEOUT)
+	if (result != WAIT_OBJECT_0)
 	{
-		// If the wait timed out, this thread is likely still on the waiters list
-		// of the condition. However, there is a race in that the thread may have been
-		// signaled or broadcast between when WaitForSingleObject decided
-		// we had timed out and this code running.
+		// A timeout or wait failure may leave this stack waiter linked. Remove it
+		// before returning so a later signal cannot access expired storage.
 
 		bool mustConsumeSemaphore = false;
 		{
@@ -675,9 +750,10 @@ static int cond_wait_internal(dng_pthread_cond_t *cond, dng_pthread_mutex_t *mut
 			bool chosen_by_signal = this_wait.chosen_by_signal;
 			bool chosen_by_broadcast = my_generation != real_cond.broadcast_generation;
 
-			if (chosen_by_signal || chosen_by_broadcast)
+			if (result == WAIT_TIMEOUT &&
+				(chosen_by_signal || chosen_by_broadcast))
 				mustConsumeSemaphore = true;
-			else
+			else if (!chosen_by_signal && !chosen_by_broadcast)
 			{
 				// Still on waiters list. Remove this waiter from list.
 				if (this_wait.next != NULL)
@@ -694,17 +770,29 @@ static int cond_wait_internal(dng_pthread_cond_t *cond, dng_pthread_mutex_t *mut
 
 		if (mustConsumeSemaphore)
 		{
-			::WaitForSingleObject(semaphore, INFINITE);
-			result = WAIT_OBJECT_0;
+			DWORD consume_result = ::WaitForSingleObject(semaphore, INFINITE);
+
+			if (consume_result == WAIT_OBJECT_0)
+				result = WAIT_OBJECT_0;
+			else
+				{
+				result = consume_result;
+				wait_error = ::GetLastError();
+				}
 		}
 	}
-	else
-		DNG_ASSERT (result == WAIT_OBJECT_0, "pthread emulation logic error");
 
 	// reacquire the mutex
 	real_mutex.Lock();
 
-	return (result == WAIT_TIMEOUT) ? DNG_ETIMEDOUT : 0;
+	if (result == WAIT_OBJECT_0)
+		return 0;
+
+	if (result == WAIT_TIMEOUT)
+		return DNG_ETIMEDOUT;
+
+	return wait_error == ERROR_SUCCESS ? ERROR_INVALID_FUNCTION
+									   : (int) wait_error;
 #endif
 }
 
@@ -834,17 +922,22 @@ int dng_pthread_once(dng_pthread_once_t *once, void (*init_func)())
 	if (once == NULL || init_func == NULL)
 		return EINVAL;
 
-	if (once->inited)
+	// CR-4209661 T-L2: Read and publish inited with Interlocked operations
+	// (full memory barriers) so any thread that observes inited != 0 also
+	// observes all of init_func's writes, including on weakly ordered
+	// processors such as ARM64.
+
+	if (::InterlockedCompareExchange(&once->inited, 0, 0) != 0)
 		return 0;
 
 	if (::InterlockedIncrement(&once->semaphore) == 0)
 	{
 		init_func();
-		once->inited = 1;
+		::InterlockedExchange(&once->inited, 1);
 	}
 	else
 	{
-		while (!once->inited)
+		while (::InterlockedCompareExchange(&once->inited, 0, 0) == 0)
 			Sleep(0);
 	}
 
@@ -956,6 +1049,41 @@ struct dng_pthread_rwlock_impl
 
 		::ReleaseSemaphore(semaphore, 1, NULL);
 	}
+
+	// CR-4208475 Q-M3 / CR-4209661: Unlink a stack waiter whose wait failed,
+	// so a later unlock cannot access its expired storage. Must be called
+	// with mutex held. Returns true if the waiter was still queued (it was
+	// never granted the lock), or false if an unlock had already removed it
+	// and granted it the lock. WakeHeadWaiter does not maintain prev links,
+	// so search forward from the head.
+
+	bool RemoveWaiter (rw_waiter *waiter)
+	{
+		rw_waiter *previous = NULL;
+
+		for (rw_waiter *current = head_waiter;
+			 current != NULL;
+			 previous = current, current = current->next)
+		{
+			if (current == waiter)
+			{
+				if (previous != NULL)
+					previous->next = current->next;
+				else
+					head_waiter = current->next;
+
+				if (current->next != NULL)
+					current->next->prev = previous;
+
+				if (tail_waiter == current)
+					tail_waiter = previous;
+
+				return true;
+			}
+		}
+
+		return false;
+	}
 #endif
 	
 	// Non copyable
@@ -1045,6 +1173,12 @@ int dng_pthread_rwlock_rdlock(dng_pthread_rwlock_t *rwlock)
 		{
 			semaphore = GetThreadSemaphore();
 
+			// CR-4208475 Q-M3 / CR-4209661: Never enqueue a stack waiter
+			// without a valid, thread-owned semaphore.
+
+			if (semaphore == NULL)
+				return ERROR_NOT_ENOUGH_MEMORY;
+
 			this_wait.next = NULL;
 			this_wait.semaphore = semaphore;
 			this_wait.is_writer = false;
@@ -1066,7 +1200,29 @@ int dng_pthread_rwlock_rdlock(dng_pthread_rwlock_t *rwlock)
 	}
 
 	if (result == 0 && doWait)
-		result = (WaitForSingleObject(semaphore, INFINITE) == WAIT_OBJECT_0) ? 0 : -1;
+	{
+		if (WaitForSingleObject(semaphore, INFINITE) != WAIT_OBJECT_0)
+		{
+			// CR-4208475 Q-M3 / CR-4209661: The wait failed. If this waiter
+			// is still queued, unlink it and fail. Otherwise an unlock has
+			// already granted this thread the read lock, so keep it to
+			// leave the reader accounting consistent, and consume the
+			// grant's semaphore signal.
+
+			bool stillQueued;
+
+			{
+				ScopedLock lock (real_rwlock.mutex);
+
+				stillQueued = real_rwlock.RemoveWaiter (&this_wait);
+			}
+
+			if (stillQueued)
+				result = -1;
+			else
+				ConsumeGrantSignal (semaphore);
+		}
+	}
 
 	return result;
 #endif
@@ -1213,6 +1369,13 @@ int dng_pthread_rwlock_wrlock(dng_pthread_rwlock_t *rwlock)
 			{
 			semaphore = GetThreadSemaphore();
 
+			// CR-4208475 Q-M3 / CR-4209661: Never enqueue a stack waiter
+			// or count a waiting writer without a valid, thread-owned
+			// semaphore.
+
+			if (semaphore == NULL)
+				return ERROR_NOT_ENOUGH_MEMORY;
+
 			this_wait.next = NULL;
 			this_wait.semaphore = semaphore;
 			this_wait.is_writer = true;
@@ -1236,7 +1399,33 @@ int dng_pthread_rwlock_wrlock(dng_pthread_rwlock_t *rwlock)
 	}
 
 	if (result == 0 && doWait)
-		result = (WaitForSingleObject(semaphore, INFINITE) == WAIT_OBJECT_0) ? 0 : -1;
+	{
+		if (WaitForSingleObject(semaphore, INFINITE) != WAIT_OBJECT_0)
+		{
+			// CR-4208475 Q-M3 / CR-4209661: The wait failed. If this waiter
+			// is still queued, unlink it, stop counting it as a waiting
+			// writer, and fail. Otherwise an unlock has already granted
+			// this thread the write lock, so keep it to leave the writer
+			// accounting consistent, and consume the grant's semaphore
+			// signal.
+
+			bool stillQueued;
+
+			{
+				ScopedLock lock (real_rwlock.mutex);
+
+				stillQueued = real_rwlock.RemoveWaiter (&this_wait);
+
+				if (stillQueued)
+					real_rwlock.writers_waiting--;
+			}
+
+			if (stillQueued)
+				result = -1;
+			else
+				ConsumeGrantSignal (semaphore);
+		}
+	}
 
 	return result;
 #endif

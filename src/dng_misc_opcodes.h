@@ -176,11 +176,17 @@ class dng_opcode_MapTable: public dng_inplace_opcode
 	
 		dng_area_spec fAreaSpec;
 		
+		// CR-4208475 U-M12: The stored table holds only fCount entries. The
+		// full 64K-entry lookup table (with entries past the end repeating
+		// the last entry, and any black-level adjustment) is built by Prepare
+		// and released by ReleasePreparedData, so each parsed or idle opcode
+		// does not hold 128 KiB.
+
 		AutoPtr<dng_memory_block> fTable;
 		
 		uint32 fCount;
   
-		AutoPtr<dng_memory_block> fBlackAdjustedTable;
+		AutoPtr<dng_memory_block> fExpandedTable;
 		
 	public:
 
@@ -214,16 +220,14 @@ class dng_opcode_MapTable: public dng_inplace_opcode
 						  dng_pixel_buffer &buffer,
 						  const dng_rect &dstArea,
 						  const dng_rect &imageBounds) override;
+
+		void ReleasePreparedData () override;
 								  
 		void ApplyAreaScale (const dng_urational &scale) override
 			{
 			fAreaSpec.ApplyAreaScale (scale);
 			}
 		
-	private:
-	
-		void ReplicateLastEntry ();
-
 	};
 
 /*****************************************************************************/

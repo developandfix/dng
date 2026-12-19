@@ -37,6 +37,10 @@
 
 /*****************************************************************************/
 
+#define qLogJXL (qDNGValidate && 0)
+
+/*****************************************************************************/
+
 // jxl requires exif data be prepended with a 4-byte TIFF offset which can be
 // all zero as long as the exif data comes immediately after.
 
@@ -249,9 +253,28 @@ class dng_jxl_decoder
 
 		bool fNeedImage = true;
 
+		// CR-4208475 U-M5: Optional per-image limit (0 = none) on the decoded
+		// bytes of the main color image, checked against the codestream's
+		// basic info before any output is allocated. A separately decoded
+		// alpha image is never larger.
+
+		uint64 fMaxDecodedBytes = 0;
+
 		bool fUseSingleThread = false;
 
 		bool fUsePixelBuffer = false;
+
+		// Optional contract for tile decodes into fMainPixelBuffer.
+
+		bool fValidatePixelBuffer = false;
+
+		dng_point fExpectedPixelBufferSize;
+
+		uint32 fExpectedPixelBufferPlanes = 0;
+
+		uint32 fExpectedPixelBufferPixelType = 0;
+
+		uint64 fExpectedPixelBufferByteCount = 0;
 
 		// Basic info.
 
@@ -294,6 +317,22 @@ class dng_jxl_decoder
 		//const_dng_image_sptr fPreviewImage;
 		
 		//const_dng_image_sptr fThumb;
+
+		// Set by dng_jxl_box_reader immediately before each ProcessBox
+		// dispatch. Provides the box's raw stream offset and on-disk size.
+
+		uint64 fCurrentBoxStreamOffset = 0;
+
+		uint64 fCurrentBoxRawSize = 0;
+
+		// Set by ProcessBox when a C2PA jumb box is detected. Copied to
+		// fShared after the decode loop, where fShared is guaranteed to
+		// exist. Using side fields avoids depending on fShared being
+		// allocated during box processing.
+
+		uint64 fC2PAManifestOffset = 0;
+
+		uint32 fC2PAManifestRawSize = 0;
 
 	public:
 

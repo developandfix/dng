@@ -99,12 +99,15 @@ dng_rect dng_opcode_FixBadPixelsConstant::SrcArea (const dng_rect &dstArea,
 	{
 	
 	dng_rect srcArea = dstArea;
+
+	// CR-4208475 Q-L3: Public callers may use translated image coordinates,
+	// so reject padding that would cross the int32 coordinate limits.
 	
-	srcArea.t -= 2;
-	srcArea.l -= 2;
+	srcArea.t = SafeInt32Sub (srcArea.t, 2);
+	srcArea.l = SafeInt32Sub (srcArea.l, 2);
 	
-	srcArea.b += 2;
-	srcArea.r += 2;
+	srcArea.b = SafeInt32Add (srcArea.b, 2);
+	srcArea.r = SafeInt32Add (srcArea.r, 2);
 	
 	return srcArea;
 	
@@ -290,6 +293,8 @@ dng_bad_pixel_list::dng_bad_pixel_list ()
 void dng_bad_pixel_list::AddPoint (const dng_point &pt)
 	{
 	
+	ClearIndex ();
+
 	fBadPoints.push_back (pt);
 	
 	}
@@ -299,10 +304,77 @@ void dng_bad_pixel_list::AddPoint (const dng_point &pt)
 void dng_bad_pixel_list::AddRect (const dng_rect &r)
 	{
 	
+	ClearIndex ();
+
 	fBadRects.push_back (r);
 	
 	}
-		
+
+/*****************************************************************************/
+
+static bool AbsDiffLessEqual (int32 a,
+							  int32 b,
+							  uint32 limit)
+	{
+
+	int64 delta = (int64) a - (int64) b;
+	uint64 absDelta = delta < 0 ? (uint64) -delta : (uint64) delta;
+
+	return absDelta <= (uint64) limit;
+
+	}
+
+/*****************************************************************************/
+
+static dng_rect ExpandBadPixelRect (const dng_rect &rect,
+									uint32 radius)
+	{
+
+	const int32 r = ConvertUint32ToInt32 (radius);
+
+	dng_rect result = rect;
+
+	result.t = SafeInt32Sub (result.t, r);
+	result.l = SafeInt32Sub (result.l, r);
+	result.b = SafeInt32Add (result.b, r);
+	result.r = SafeInt32Add (result.r, r);
+
+	return result;
+
+	}
+
+/*****************************************************************************/
+
+static dng_rect ExpandBadPixelPoint (const dng_point &pt,
+									 uint32 radius)
+	{
+
+	const int32 r = ConvertUint32ToInt32 (radius);
+
+	return dng_rect (SafeInt32Sub (pt.v, r),
+					 SafeInt32Sub (pt.h, r),
+					 SafeInt32Add (SafeInt32Add (pt.v, r), 1),
+					 SafeInt32Add (SafeInt32Add (pt.h, r), 1));
+
+	}
+
+/*****************************************************************************/
+
+static dng_rect PadBadPixelArea (const dng_rect &area,
+								 int32 padding)
+	{
+
+	dng_rect result = area;
+
+	result.t = SafeInt32Sub (result.t, padding);
+	result.l = SafeInt32Sub (result.l, padding);
+	result.b = SafeInt32Add (result.b, padding);
+	result.r = SafeInt32Add (result.r, padding);
+
+	return result;
+
+	}
+
 /*****************************************************************************/
 
 static bool SortBadPoints (const dng_point &a,
@@ -352,6 +424,8 @@ static bool SortBadRects (const dng_rect &a,
 void dng_bad_pixel_list::Sort ()
 	{
 	
+	ClearIndex ();
+
 	if (PointCount () > 1)
 		{
 	
@@ -379,51 +453,120 @@ bool dng_bad_pixel_list::IsPointIsolated (uint32 index,
 	{
 	
 	dng_point pt = Point (index);
-	
-	// Search backward through bad point list.
-	
-	for (int32 j = index - 1; j >= 0; j--)
+
+	const int32 radius32 = ConvertUint32ToInt32 (radius);
+
+	// CR-4208475 B2-11: With the index built, find other bad points in each
+	// row of the window by binary search instead of scanning the list. The
+	// answer is the same. A window that does not fit in int32 keeps the
+	// original scans, which can find a neighbor before overflowing.
+
+	const int64 radius64 = radius32;
+
+	const bool windowFits = ((int64) pt.v - radius64 >= INT32_MIN &&
+							 (int64) pt.v + radius64 <= INT32_MAX &&
+							 (int64) pt.h - radius64 >= INT32_MIN &&
+							 (int64) pt.h + radius64 <= INT32_MAX);
+
+	if (fIndexed && fPointsSorted && windowFits)
 		{
-		
-		const dng_point &pt2 = Point (j);
-		
-		if (pt2.v < pt.v - (int32) radius)
+
+		const int32 left  = (int32) (pt.h - radius64);
+		const int32 right = (int32) (pt.h + radius64);
+
+		const int64 lastRow = pt.v + radius64;
+
+		for (int64 row = pt.v - radius64; row <= lastRow; row++)
 			{
-			break;
+
+			auto it = std::lower_bound (fBadPoints.begin (),
+										fBadPoints.end	 (),
+										dng_point ((int32) row, left),
+										SortBadPoints);
+
+			for (; it != fBadPoints.end () && it->v == row && it->h <= right; ++it)
+				{
+
+				if ((uint32) (it - fBadPoints.begin ()) != index)
+					{
+					return false;
+					}
+
+				}
+
+			}
+
+		}
+
+	else
+		{
+	
+		// Search backward through bad point list.
+		
+		for (int32 j = index - 1; j >= 0; j--)
+			{
+			
+			const dng_point &pt2 = Point (j);
+			
+			if (pt2.v < SafeInt32Sub (pt.v, radius32))
+				{
+				break;
+				}
+				
+			if (AbsDiffLessEqual (pt2.h, pt.h, radius))
+				{
+				return false;
+				}
+			
 			}
 			
-		if (Abs_int32 (pt2.h - pt.h) <= radius)
+		// Search forward through bad point list.
+		
+		for (uint32 k = index + 1; k < PointCount (); k++)
 			{
-			return false;
-			}
-		
-		}
-		
-	// Search forward through bad point list.
-	
-	for (uint32 k = index + 1; k < PointCount (); k++)
-		{
-		
-		const dng_point &pt2 = Point (k);
-		
-		if (pt2.v > pt.v + (int32) radius)
-			{
-			break;
-			}
 			
-		if (Abs_int32 (pt2.h - pt.h) <= radius)
-			{
-			return false;
+			const dng_point &pt2 = Point (k);
+			
+			if (pt2.v > SafeInt32Add (pt.v, radius32))
+				{
+				break;
+				}
+				
+			if (AbsDiffLessEqual (pt2.h, pt.h, radius))
+				{
+				return false;
+				}
+			
 			}
-		
+
 		}
-		
+	
 	// Search through bad rectangle list.
 	
-	dng_rect testRect (pt.v - radius,
-					   pt.h - radius,
-					   pt.v + radius + 1,
-					   pt.h + radius + 1);
+	// CR-4208475 P-L2: Bad-pixel opcode coordinates are file data. Keep
+	// the small isolation padding checks overflow-safe before overlap tests.
+
+	dng_rect testRect = ExpandBadPixelPoint (pt, radius);
+
+	// CR-4208475 B2-11: With the index built, a rectangle overlaps the
+	// window exactly when it overlaps one of the window's rows.
+
+	if (fIndexed)
+		{
+
+		for (int64 row = testRect.t; row < testRect.b; row++)
+			{
+
+			if (IndexedRectOverlapsRow ((int32) row, testRect.l, testRect.r))
+				{
+				return false;
+				}
+
+			}
+
+		return true;
+
+		}
 	
 	for (uint32 n = 0; n < RectCount (); n++)
 		{
@@ -447,12 +590,7 @@ bool dng_bad_pixel_list::IsRectIsolated (uint32 index,
 										 uint32 radius) const
 	{
 	
-	dng_rect testRect = Rect (index);
-	
-	testRect.t -= radius;
-	testRect.l -= radius;
-	testRect.b += radius;
-	testRect.r += radius;
+	dng_rect testRect = ExpandBadPixelRect (Rect (index), radius);
 	
 	for (uint32 n = 0; n < RectCount (); n++)
 		{
@@ -494,45 +632,80 @@ bool dng_bad_pixel_list::IsPointValid (const dng_point &pt,
 	
 	if (index != kNoIndex)
 		{
-		
-		// Search backward through bad point list.
-		
-		for (int32 j = index - 1; j >= 0; j--)
+
+		// CR-4208475 B2-11: With the index built, look for another entry
+		// equal to pt by binary search. The scans below find the same.
+
+		if (fIndexed && fPointsSorted)
 			{
-			
-			const dng_point &pt2 = Point (j);
-			
-			if (pt2.v < pt.v)
-				{
-				break;
-				}
-				
-			if (pt2 == pt)
+
+			const auto range = std::equal_range (fBadPoints.begin (),
+												 fBadPoints.end	  (),
+												 pt,
+												 SortBadPoints);
+
+			const uint32 first = (uint32) (range.first	- fBadPoints.begin ());
+			const uint32 last  = (uint32) (range.second - fBadPoints.begin ());
+
+			const uint32 self = (index >= first && index < last) ? 1 : 0;
+
+			if (last - first > self)
 				{
 				return false;
 				}
-			
+
 			}
-		
-		// Search forward through bad point list.
-		
-		for (uint32 k = index + 1; k < PointCount (); k++)
+
+		else
 			{
+		
+			// Search backward through bad point list.
 			
-			const dng_point &pt2 = Point (k);
-			
-			if (pt2.v > pt.v)
+			for (int32 j = index - 1; j >= 0; j--)
 				{
-				break;
-				}
 				
-			if (pt2 == pt)
-				{
-				return false;
+				const dng_point &pt2 = Point (j);
+				
+				if (pt2.v < pt.v)
+					{
+					break;
+					}
+					
+				if (pt2 == pt)
+					{
+					return false;
+					}
+				
 				}
 			
+			// Search forward through bad point list.
+			
+			for (uint32 k = index + 1; k < PointCount (); k++)
+				{
+				
+				const dng_point &pt2 = Point (k);
+				
+				if (pt2.v > pt.v)
+					{
+					break;
+					}
+					
+				if (pt2 == pt)
+					{
+					return false;
+					}
+				
+				}
+
 			}
 		
+		}
+
+	// CR-4208475 B2-11: With the index built, query the segment tree.
+
+	if (fIndexed)
+		{
+		return !IndexedRectContains (pt);
 		}
 	
 	// Search through bad rectangle list.
@@ -556,6 +729,303 @@ bool dng_bad_pixel_list::IsPointValid (const dng_point &pt,
 		
 	return true;
 	
+	}
+
+/*****************************************************************************/
+
+void dng_bad_pixel_list::ClearIndex ()
+	{
+
+	fIndexed	  = false;
+	fPointsSorted = false;
+
+	fRectRows.clear ();
+
+	fRectLeaves = 0;
+
+	fRectNodeStart.clear ();
+	fRectSpans	  .clear ();
+
+	}
+
+/*****************************************************************************/
+
+void dng_bad_pixel_list::BuildIndex ()
+	{
+
+	ClearIndex ();
+
+	// Point queries use binary search, which needs the Sort order. If the
+	// points are not sorted, those queries keep their linear scans.
+
+	fPointsSorted = std::is_sorted (fBadPoints.begin (),
+									fBadPoints.end	 (),
+									SortBadPoints);
+
+	// Collect the distinct row boundaries of the non-empty rectangles.
+	// Empty rectangles contain and overlap nothing, so they are left out.
+
+	const uint32 rectCount = RectCount ();
+
+	for (uint32 index = 0; index < rectCount; index++)
+		{
+
+		const dng_rect &r = Rect (index);
+
+		if (r.NotEmpty ())
+			{
+			fRectRows.push_back (r.t);
+			fRectRows.push_back (r.b);
+			}
+
+		}
+
+	std::sort (fRectRows.begin (), fRectRows.end ());
+
+	fRectRows.erase (std::unique (fRectRows.begin (), fRectRows.end ()),
+					 fRectRows.end ());
+
+	if (fRectRows.size () >= 2)
+		{
+
+		// Build a segment tree over the row bands between consecutive
+		// boundaries. Each rectangle's column span is added to the nodes
+		// that exactly cover its rows, at most two per tree level.
+
+		const uint32 bands = (uint32) fRectRows.size () - 1;
+
+		fRectLeaves = 1;
+
+		while (fRectLeaves < bands)
+			{
+			fRectLeaves <<= 1;
+			}
+
+		struct node_entry
+			{
+			uint32 node;
+			rect_span span;
+			};
+
+		std::vector<node_entry> entries;
+
+		// Fail beyond an index size far above real lists, rather than
+		// build a huge index.
+
+		const size_t kMaxEntries = size_t (1) << 24;
+
+		for (uint32 index = 0; index < rectCount; index++)
+			{
+
+			const dng_rect &r = Rect (index);
+
+			if (r.IsEmpty ())
+				{
+				continue;
+				}
+
+			uint32 lo = (uint32) (std::lower_bound (fRectRows.begin (),
+													fRectRows.end	(),
+													r.t) - fRectRows.begin ());
+
+			uint32 hi = (uint32) (std::lower_bound (fRectRows.begin (),
+													fRectRows.end	(),
+													r.b) - fRectRows.begin ());
+
+			const rect_span span = { r.l, r.r };
+
+			for (lo += fRectLeaves, hi += fRectLeaves; lo < hi; lo >>= 1, hi >>= 1)
+				{
+
+				if (lo & 1)
+					{
+					entries.push_back ({ lo++, span });
+					}
+
+				if (hi & 1)
+					{
+					entries.push_back ({ --hi, span });
+					}
+
+				}
+
+			if (entries.size () > kMaxEntries)
+				{
+				ThrowBadFormat ("Bad pixel list is too large to index");
+				}
+
+			}
+
+		std::sort (entries.begin (),
+				   entries.end	 (),
+				   [] (const node_entry &a, const node_entry &b)
+				   {
+				   return (a.node != b.node) ? (a.node < b.node)
+											 : (a.span.l < b.span.l);
+				   });
+
+		// Merge each node's spans into disjoint spans, sorted by column.
+
+		const uint32 nodeCount = 2 * fRectLeaves;
+
+		fRectNodeStart.assign (nodeCount + 1, 0);
+
+		size_t next = 0;
+
+		for (uint32 node = 0; node < nodeCount; node++)
+			{
+
+			const uint32 start = (uint32) fRectSpans.size ();
+
+			fRectNodeStart [node] = start;
+
+			for (; next < entries.size () && entries [next].node == node; next++)
+				{
+
+				const rect_span &span = entries [next].span;
+
+				if (fRectSpans.size () > start &&
+					span.l <= fRectSpans.back ().r)
+					{
+					fRectSpans.back ().r = Max_int32 (fRectSpans.back ().r, span.r);
+					}
+
+				else
+					{
+					fRectSpans.push_back (span);
+					}
+
+				}
+
+			}
+
+		fRectNodeStart [nodeCount] = (uint32) fRectSpans.size ();
+
+		}
+
+	fIndexed = true;
+
+	}
+
+/*****************************************************************************/
+
+void dng_bad_pixel_list::PointRowRange (int32 top,
+										int32 bottom,
+										uint32 &first,
+										uint32 &last) const
+	{
+
+	first = 0;
+	last  = PointCount ();
+
+	if (fIndexed && fPointsSorted)
+		{
+
+		first = (uint32) (std::lower_bound (fBadPoints.begin (),
+											fBadPoints.end	 (),
+											dng_point (top, INT32_MIN),
+											SortBadPoints) - fBadPoints.begin ());
+
+		last = (uint32) (std::lower_bound (fBadPoints.begin (),
+										   fBadPoints.end	(),
+										   dng_point (bottom, INT32_MIN),
+										   SortBadPoints) - fBadPoints.begin ());
+
+		last = Max_uint32 (first, last);
+
+		}
+
+	}
+
+/*****************************************************************************/
+
+bool dng_bad_pixel_list::IndexedRectContains (const dng_point &pt) const
+	{
+
+	if (fRectLeaves == 0 ||
+		pt.v <	fRectRows.front () ||
+		pt.v >= fRectRows.back	())
+		{
+		return false;
+		}
+
+	// The band holding the row, then each tree node above it.
+
+	const uint32 band = (uint32) (std::upper_bound (fRectRows.begin (),
+													fRectRows.end	(),
+													pt.v) - fRectRows.begin ()) - 1;
+
+	for (uint32 node = band + fRectLeaves; node >= 1; node >>= 1)
+		{
+
+		const rect_span *first = fRectSpans.data () + fRectNodeStart [node	  ];
+		const rect_span *last  = fRectSpans.data () + fRectNodeStart [node + 1];
+
+		// The last span starting at or before the column.
+
+		const rect_span *span = std::upper_bound (first,
+												  last,
+												  pt.h,
+												  [] (int32 h, const rect_span &s)
+												  {
+												  return h < s.l;
+												  });
+
+		if (span != first && pt.h < (span - 1)->r)
+			{
+			return true;
+			}
+
+		}
+
+	return false;
+
+	}
+
+/*****************************************************************************/
+
+bool dng_bad_pixel_list::IndexedRectOverlapsRow (int32 row,
+												 int32 left,
+												 int32 right) const
+	{
+
+	if (fRectLeaves == 0 ||
+		row <  fRectRows.front () ||
+		row >= fRectRows.back  ())
+		{
+		return false;
+		}
+
+	const uint32 band = (uint32) (std::upper_bound (fRectRows.begin (),
+													fRectRows.end	(),
+													row) - fRectRows.begin ()) - 1;
+
+	for (uint32 node = band + fRectLeaves; node >= 1; node >>= 1)
+		{
+
+		const rect_span *first = fRectSpans.data () + fRectNodeStart [node	  ];
+		const rect_span *last  = fRectSpans.data () + fRectNodeStart [node + 1];
+
+		// The first span ending after left; spans are disjoint, so their
+		// ends increase too.
+
+		const rect_span *span = std::upper_bound (first,
+												  last,
+												  left,
+												  [] (int32 x, const rect_span &s)
+												  {
+												  return x < s.r;
+												  });
+
+		if (span != last && span->l < right)
+			{
+			return true;
+			}
+
+		}
+
+	return false;
+
 	}
 		
 /*****************************************************************************/
@@ -696,8 +1166,20 @@ void dng_opcode_FixBadPixelsList::PutData (dng_stream &stream) const
 	
 	uint32 pCount = fList->PointCount ();
 	uint32 rCount = fList->RectCount  ();
-	
-	stream.Put_uint32 (12 + pCount * 8 + rCount * 16);
+
+	// CR-4208475 M-L5: Mirror the parser-side SafeUint32Add /
+	// SafeUint32Mult preflight used by GetData on the same payload
+	// layout (12 + pCount * 8 + rCount * 16). The write path
+	// previously used raw uint32 arithmetic, so a list whose
+	// (pCount, rCount) wrapped uint32 would have written a truncated
+	// size header that no longer matched the bytes actually emitted.
+
+	uint32 payloadSize =
+		SafeUint32Add (12,
+					   SafeUint32Add (SafeUint32Mult (pCount, 8),
+									  SafeUint32Mult (rCount, 16)));
+
+	stream.Put_uint32 (payloadSize);
 	
 	stream.Put_uint32 (fBayerPhase);
 	
@@ -749,12 +1231,11 @@ dng_rect dng_opcode_FixBadPixelsList::SrcArea (const dng_rect &dstArea,
 		}
 	
 	dng_rect srcArea = dstArea;
-	
-	srcArea.t -= padding;
-	srcArea.l -= padding;
-	
-	srcArea.b += padding;
-	srcArea.r += padding;
+
+	if (padding)
+		{
+		srcArea = PadBadPixelArea (dstArea, padding);
+		}
 	
 	return srcArea;
 	
@@ -774,7 +1255,7 @@ dng_point dng_opcode_FixBadPixelsList::SrcRepeat ()
 void dng_opcode_FixBadPixelsList::Prepare (dng_negative & /* negative */,
 										   uint32 /* threadCount */,
 										   const dng_point & /* tileSize */,
-										   const dng_rect & /* imageBounds */,
+										   const dng_rect &imageBounds,
 										   uint32 imagePlanes,
 										   uint32 bufferPixelType,
 										   dng_memory_allocator & /* allocator */)
@@ -796,6 +1277,62 @@ void dng_opcode_FixBadPixelsList::Prepare (dng_negative & /* negative */,
 		
 		ThrowBadFormat ();
 		
+		}
+
+	// CR-4208475 B2-11: A small list could force quadratic work per pixel:
+	// every donor check scanned every rectangle, and isolation checks
+	// scanned the lists. Index the list so those queries are logarithmic,
+	// with the same results.
+
+	fList->BuildIndex ();
+
+	// Only single-row and single-column rectangles use their isolation,
+	// and only if some tile processes them, i.e., they intersect the image.
+	// Decide that once here. Each check scans every rectangle, so fail
+	// beyond a pair budget far above real lists rather than run quadratic
+	// work.
+
+	const uint32 rectCount = fList->RectCount ();
+
+	fRectIsolated.assign (rectCount, 0);
+
+	const uint64 kMaxIsolationPairs = uint64 (1) << 28;
+
+	uint64 isolationPairs = 0;
+
+	for (uint32 index = 0; index < rectCount; index++)
+		{
+
+		const dng_rect &badRect = fList->Rect (index);
+
+		if ((badRect & imageBounds).IsEmpty ())
+			{
+			continue;
+			}
+
+		// ProcessArea used to expand every processed rectangle to test its
+		// isolation, so keep that expansion's overflow check.
+
+		(void) ExpandBadPixelRect (badRect, kBadRectPadding);
+
+		const bool singleColumn = ((int64) badRect.r == (int64) badRect.l + 1);
+		const bool singleRow	= ((int64) badRect.b == (int64) badRect.t + 1);
+
+		if (singleColumn || singleRow)
+			{
+
+			isolationPairs += rectCount;
+
+			if (isolationPairs > kMaxIsolationPairs)
+				{
+				ThrowBadFormat ("Too many bad pixel rectangles");
+				}
+
+			fRectIsolated [index] =
+				fList->IsRectIsolated (index, kBadRectPadding) ? 1 : 0;
+
+			}
+
 		}
 		
 	}
@@ -1724,6 +2261,114 @@ void dng_opcode_FixBadPixelsList::FixClusteredRect (dng_pixel_buffer &buffer,
 
 /*****************************************************************************/
 
+void dng_opcode_FixBadPixelsList::FixClusteredRectUnion
+										(dng_pixel_buffer &buffer,
+										 const dng_rect &dstArea,
+										 const std::vector<dng_rect> &overlaps,
+										 const dng_rect &imageBounds)
+	{
+
+	// CR-4208475 B2-11: Repair each pixel in the union of the clustered
+	// overlaps, which all lie within dstArea, exactly once, as row runs. A
+	// 2D difference array of coverage counts finds the union in time linear
+	// in the number of overlaps plus the area, however much they overlap.
+
+	const uint32 width	= dstArea.W ();
+	const uint32 height = dstArea.H ();
+
+	const uint32 stride = SafeUint32Add (width, 1);
+
+	std::vector<int32> coverage (SafeUint32Mult (SafeUint32Add (height, 1),
+												 stride),
+								 0);
+
+	for (const dng_rect &overlap : overlaps)
+		{
+
+		const uint32 t = (uint32) (overlap.t - dstArea.t);
+		const uint32 b = (uint32) (overlap.b - dstArea.t);
+		const uint32 l = (uint32) (overlap.l - dstArea.l);
+		const uint32 r = (uint32) (overlap.r - dstArea.l);
+
+		coverage [t * stride + l]++;
+		coverage [t * stride + r]--;
+		coverage [b * stride + l]--;
+		coverage [b * stride + r]++;
+
+		}
+
+	for (uint32 row = 0; row < height; row++)
+		{
+
+		// Turn this row into coverage counts (2D prefix sums).
+
+		int32 *line = coverage.data () + row * stride;
+
+		const int32 *above = row ? line - stride : nullptr;
+
+		for (uint32 col = 0; col < width; col++)
+			{
+
+			int32 count = line [col];
+
+			if (col)
+				{
+				count += line [col - 1];
+				}
+
+			if (above)
+				{
+
+				count += above [col];
+
+				if (col)
+					{
+					count -= above [col - 1];
+					}
+
+				}
+
+			line [col] = count;
+
+			}
+
+		// Repair each covered run in this row.
+
+		uint32 col = 0;
+
+		while (col < width)
+			{
+
+			if (line [col] <= 0)
+				{
+				col++;
+				continue;
+				}
+
+			const uint32 runStart = col;
+
+			while (col < width && line [col] > 0)
+				{
+				col++;
+				}
+
+			const int32 v = dstArea.t + (int32) row;
+
+			FixClusteredRect (buffer,
+							  dng_rect (v,
+										dstArea.l + (int32) runStart,
+										v + 1,
+										dstArea.l + (int32) col),
+							  imageBounds);
+
+			}
+
+		}
+
+	}
+
+/*****************************************************************************/
+
 void dng_opcode_FixBadPixelsList::ProcessArea (dng_negative & /* negative */,
 											   uint32 /* threadIndex */,
 											   dng_pixel_buffer &srcBuffer,
@@ -1739,18 +2384,26 @@ void dng_opcode_FixBadPixelsList::ProcessArea (dng_negative & /* negative */,
 		
 	if (rectCount)
 		{
-		fixArea.t -= kBadRectPadding;
-		fixArea.l -= kBadRectPadding;
-		fixArea.b += kBadRectPadding;
-		fixArea.r += kBadRectPadding;
+		fixArea = PadBadPixelArea (fixArea, kBadRectPadding);
 		}
 		
 	bool didFixPoint = false;
 		
 	if (pointCount)
 		{
+
+		// CR-4208475 B2-11: Visit only the points in fixArea's rows when the
+		// list is indexed; the same points, in the same order.
+
+		uint32 firstPoint = 0;
+		uint32 lastPoint  = pointCount;
+
+		fList->PointRowRange (fixArea.t,
+							  fixArea.b,
+							  firstPoint,
+							  lastPoint);
 		
-		for (uint32 pointIndex = 0; pointIndex < pointCount; pointIndex++)
+		for (uint32 pointIndex = firstPoint; pointIndex < lastPoint; pointIndex++)
 			{
 			
 			dng_point badPoint = fList->Point (pointIndex);
@@ -1765,10 +2418,10 @@ void dng_opcode_FixBadPixelsList::ProcessArea (dng_negative & /* negative */,
 														  kBadPointPadding);
 				
 				if (isIsolated &&
-					badPoint.v >= imageBounds.t + kBadPointPadding &&
-					badPoint.h >= imageBounds.l + kBadPointPadding &&
-					badPoint.v <  imageBounds.b - kBadPointPadding &&
-					badPoint.h <  imageBounds.r - kBadPointPadding)
+					badPoint.v >= SafeInt32Add (imageBounds.t, kBadPointPadding) &&
+					badPoint.h >= SafeInt32Add (imageBounds.l, kBadPointPadding) &&
+					badPoint.v <  SafeInt32Sub (imageBounds.b, kBadPointPadding) &&
+					badPoint.h <  SafeInt32Sub (imageBounds.r, kBadPointPadding))
 					{
 					
 					FixIsolatedPixel (srcBuffer,
@@ -1804,6 +2457,14 @@ void dng_opcode_FixBadPixelsList::ProcessArea (dng_negative & /* negative */,
 									 SrcRepeat ().h);
 			
 			}
+
+		// CR-4208475 B2-11: Clustered repairs read only pixels outside every
+		// bad rectangle, and isolated single rows and columns have no other
+		// rectangle nearby, so no repair reads a pixel another repair
+		// writes, and the order and number of repairs do not change the
+		// result. Collect the clustered overlaps first.
+
+		std::vector<dng_rect> clusteredOverlaps;
 	
 		for (uint32 rectIndex = 0; rectIndex < rectCount; rectIndex++)
 			{
@@ -1815,13 +2476,17 @@ void dng_opcode_FixBadPixelsList::ProcessArea (dng_negative & /* negative */,
 			if (overlap.NotEmpty ())
 				{
 				
-				bool isIsolated = fList->IsRectIsolated (rectIndex,
+				// Prepare decides isolation for the rectangles that use it.
+
+				bool isIsolated = (fRectIsolated.size () == rectCount)
+								? (fRectIsolated [rectIndex] != 0)
+								: fList->IsRectIsolated (rectIndex,
 														 kBadRectPadding);
 														 
 				if (isIsolated &&
-					badRect.r == badRect.l + 1 &&
-					badRect.l >= imageBounds.l + SrcRepeat ().h &&
-					badRect.r <= imageBounds.r - SrcRepeat ().v)
+					badRect.r == SafeInt32Add (badRect.l, 1) &&
+					badRect.l >= SafeInt32Add (imageBounds.l, SrcRepeat ().h) &&
+					badRect.r <= SafeInt32Sub (imageBounds.r, SrcRepeat ().v))
 					{
 					
 					FixSingleColumn (srcBuffer,
@@ -1830,9 +2495,9 @@ void dng_opcode_FixBadPixelsList::ProcessArea (dng_negative & /* negative */,
 					}
 					
 				else if (isIsolated &&
-						 badRect.b == badRect.t + 1 &&
-						 badRect.t >= imageBounds.t + SrcRepeat ().h &&
-						 badRect.b <= imageBounds.b - SrcRepeat ().v)
+						 badRect.b == SafeInt32Add (badRect.t, 1) &&
+						 badRect.t >= SafeInt32Add (imageBounds.t, SrcRepeat ().h) &&
+						 badRect.b <= SafeInt32Sub (imageBounds.b, SrcRepeat ().v))
 					{
 					
 					FixSingleRow (srcBuffer,
@@ -1843,14 +2508,61 @@ void dng_opcode_FixBadPixelsList::ProcessArea (dng_negative & /* negative */,
 				else
 					{
 					
-					FixClusteredRect (srcBuffer,
-									  overlap,
-									  imageBounds);
+					clusteredOverlaps.push_back (overlap);
 									 
 					}
 				
 				}
 			
+			}
+
+		// Repairing each overlap costs its area, which, summed over
+		// overlapping rectangles, could be many times the tile area. The
+		// union pass repairs each pixel once, but costs time and memory in
+		// proportion to the tile area. So use it only when the overlaps'
+		// total area exceeds the tile's; otherwise repair each overlap,
+		// which then costs at most one repair per tile pixel. Each overlap
+		// lies within dstArea, whose sides fit in int32, so the running
+		// total stays below twice the tile area and cannot overflow.
+
+		const uint64 tileArea = (uint64) dstArea.W () * (uint64) dstArea.H ();
+
+		uint64 overlapArea = 0;
+
+		for (const dng_rect &overlap : clusteredOverlaps)
+			{
+
+			overlapArea += (uint64) overlap.W () * (uint64) overlap.H ();
+
+			if (overlapArea > tileArea)
+				{
+				break;
+				}
+
+			}
+
+		if (overlapArea > tileArea)
+			{
+
+			FixClusteredRectUnion (srcBuffer,
+								   dstArea,
+								   clusteredOverlaps,
+								   imageBounds);
+
+			}
+
+		else
+			{
+
+			for (const dng_rect &overlap : clusteredOverlaps)
+				{
+
+				FixClusteredRect (srcBuffer,
+								  overlap,
+								  imageBounds);
+
+				}
+
 			}
 			
 		}

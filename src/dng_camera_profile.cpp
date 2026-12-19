@@ -69,21 +69,20 @@ dng_string StripProfileGroupPrefix (const dng_string &name)
 void dng_camera_profile_id::AddDigest (dng_md5_printer &printer) const
 	{
 	
-	printer.Process ("DCPI", 4);
+	printer.ProcessPtr ("DCPI", 4);
 
 	if (Name ().NotEmpty ())
 		{
 		
-		printer.Process (Name ().Get (),
-						 Name ().Length ());
+		printer.ProcessPtr (Name ().Get (),
+							Name ().Length ());
 		
 		}
 
 	if (Fingerprint ().IsValid ())
 		{
 		
-		printer.Process (fFingerprint.data,
-						 uint32 (sizeof (fFingerprint.data)));
+		printer.Process (fFingerprint);
 		
 		}
 	
@@ -516,6 +515,8 @@ static void FingerprintMatrix (dng_md5_printer_stream &printer,
 	
 	// Tag's Put routine doesn't write the header, only the data
 
+	// The Put routine handles endian byte swapping if needed.
+
 	tag.Put (printer);
 
 	}
@@ -563,12 +564,10 @@ dng_fingerprint dng_camera_profile::CalculateFingerprint (bool renderDataOnly) c
 	
 	DNG_ASSERT (!fWasStubbed, "CalculateFingerprint on stubbed profile");
 
-	dng_md5_printer_stream printer;
-
 	// MD5 hash is always calculated on little endian data.
 
-	printer.SetLittleEndian ();
-	
+	dng_md5_printer_le_stream printer;
+
 	// The data that we fingerprint closely matches that saved
 	// by the profile_tag_set class in dng_image_writer.cpp, with
 	// the exception of the fingerprint itself.
@@ -784,8 +783,7 @@ dng_fingerprint dng_camera_profile::CalculateFingerprint (bool renderDataOnly) c
 			
 			dng_fingerprint digest = pgtm->GetFingerprint ();
 
-			printer.Put (digest.data,
-						 uint32 (sizeof (digest.data)));
+			printer.Put (digest);
 			
 			}
 
@@ -803,8 +801,7 @@ dng_fingerprint dng_camera_profile::CalculateFingerprint (bool renderDataOnly) c
 			printer.Put ("hdr", 3);
 
 			if (range.fHintMaxOutputValue != 1.0f)
-				printer.Put (&range.fHintMaxOutputValue,
-							 uint32 (sizeof (range.fHintMaxOutputValue)));
+				printer.Put_real32 (range.fHintMaxOutputValue);
 			
 			}
 			
@@ -815,14 +812,13 @@ dng_fingerprint dng_camera_profile::CalculateFingerprint (bool renderDataOnly) c
 	if (HasMaskedRGBTables ())
 		{
 		
-		dng_md5_printer rgbTablesPrinter;
+		dng_md5_printer_le_stream rgbTablesPrinter;
 		
 		MaskedRGBTables ().AddDigest (rgbTablesPrinter);
 		
 		auto rgbTableDigest = rgbTablesPrinter.Result ();
 		
-		printer.Put (rgbTableDigest.data,
-					 uint32 (sizeof (rgbTableDigest.data)));
+		printer.Put (rgbTableDigest);
 		
 		}
 
@@ -835,18 +831,15 @@ dng_fingerprint dng_camera_profile::CalculateFingerprint (bool renderDataOnly) c
 dng_fingerprint dng_camera_profile::UniqueID () const
 	{
 
-	dng_md5_printer_stream printer;
-
 	// MD5 hash is always calculated on little endian data.
 
-	printer.SetLittleEndian ();
+	dng_md5_printer_le_stream printer;
 
 	// Start with the existing fingerprint.
  
 	dng_fingerprint fingerprint = Fingerprint ();
 	
-	printer.Put (fingerprint.data,
-				 (uint32) sizeof (fingerprint.data));
+	printer.Put (fingerprint);
 
 	// Also include the UniqueCameraModelRestriction tag.
 
@@ -1471,6 +1464,38 @@ bool dng_camera_profile::IsValid (uint32 channels) const
 
 /*****************************************************************************/
 
+// CR-4209661 T-M2: Hue/sat map and look table data counts are validated in
+// dng_camera_profile_info::ParseTag against the dimensions known when the
+// data tag is parsed. A later duplicate dimensions tag can change those
+// dimensions, so recheck the saved count against the final dimensions
+// before allocating the map. Both the full encoding and the encoding that
+// omits saturation zero are accepted. Returns false for a mismatch, in
+// which case the map is omitted, as the parser does for a data tag whose
+// count does not match.
+
+static bool HueSatMapCountMatches (uint32 count,
+								   uint32 hues,
+								   uint32 sats,
+								   uint32 vals,
+								   bool &skipSat0)
+	{
+
+	skipSat0 = (count == SafeUint32Mult (hues,
+										 SafeUint32Sub (sats, 1),
+										 vals,
+										 3));
+
+	if (skipSat0)
+		{
+		return true;
+		}
+
+	return count == SafeUint32Mult (hues, sats, vals, 3);
+
+	}
+
+/*****************************************************************************/
+
 void dng_camera_profile::ReadHueSatMap (dng_stream &stream,
 										dng_hue_sat_map &hueSatMap,
 										uint32 hues,
@@ -1618,18 +1643,20 @@ void dng_camera_profile::Parse (dng_stream &stream,
 
 	SetProfileCalibrationSignature (profileInfo.fProfileCalibrationSignature.Get ());
 
+	bool skipSat0 = false;
+
 	if (profileInfo.fHueSatDeltas1Offset != 0 &&
-		profileInfo.fHueSatDeltas1Count	 != 0)
+		profileInfo.fHueSatDeltas1Count	 != 0 &&
+		HueSatMapCountMatches (profileInfo.fHueSatDeltas1Count,
+							   profileInfo.fProfileHues,
+							   profileInfo.fProfileSats,
+							   profileInfo.fProfileVals,
+							   skipSat0))
 		{
 
 		TempBigEndian setEndianness (stream, profileInfo.fBigEndian);
 
 		stream.SetReadPosition (profileInfo.fHueSatDeltas1Offset);
-		
-		bool skipSat0 = (profileInfo.fHueSatDeltas1Count ==
-						 SafeUint32Mult (profileInfo.fProfileHues,
-										 SafeUint32Sub (profileInfo.fProfileSats, 1),
-										 profileInfo.fProfileVals, 3));
 
 		ReadHueSatMap (stream,
 					   fHueSatDeltas1,
@@ -1641,17 +1668,17 @@ void dng_camera_profile::Parse (dng_stream &stream,
 		}
 
 	if (profileInfo.fHueSatDeltas2Offset != 0 &&
-		profileInfo.fHueSatDeltas2Count	 != 0)
+		profileInfo.fHueSatDeltas2Count	 != 0 &&
+		HueSatMapCountMatches (profileInfo.fHueSatDeltas2Count,
+							   profileInfo.fProfileHues,
+							   profileInfo.fProfileSats,
+							   profileInfo.fProfileVals,
+							   skipSat0))
 		{
 
 		TempBigEndian setEndianness (stream, profileInfo.fBigEndian);
 
 		stream.SetReadPosition (profileInfo.fHueSatDeltas2Offset);
-
-		bool skipSat0 = (profileInfo.fHueSatDeltas2Count ==
-						 SafeUint32Mult (profileInfo.fProfileHues,
-										 SafeUint32Sub (profileInfo.fProfileSats, 1),
-										 profileInfo.fProfileVals, 3));
 
 		ReadHueSatMap (stream,
 					   fHueSatDeltas2,
@@ -1663,16 +1690,17 @@ void dng_camera_profile::Parse (dng_stream &stream,
 		}
 
 	if (profileInfo.fHueSatDeltas3Offset != 0 &&
-		profileInfo.fHueSatDeltas3Count	 != 0)
+		profileInfo.fHueSatDeltas3Count	 != 0 &&
+		HueSatMapCountMatches (profileInfo.fHueSatDeltas3Count,
+							   profileInfo.fProfileHues,
+							   profileInfo.fProfileSats,
+							   profileInfo.fProfileVals,
+							   skipSat0))
 		{
 
 		TempBigEndian setEndianness (stream, profileInfo.fBigEndian);
 
 		stream.SetReadPosition (profileInfo.fHueSatDeltas3Offset);
-
-		bool skipSat0 = (profileInfo.fHueSatDeltas3Count == profileInfo.fProfileHues *
-														   (profileInfo.fProfileSats - 1) *
-															profileInfo.fProfileVals * 3);
 
 		ReadHueSatMap (stream,
 					   fHueSatDeltas3,
@@ -1684,17 +1712,17 @@ void dng_camera_profile::Parse (dng_stream &stream,
 		}
 
 	if (profileInfo.fLookTableOffset != 0 &&
-		profileInfo.fLookTableCount	 != 0)
+		profileInfo.fLookTableCount	 != 0 &&
+		HueSatMapCountMatches (profileInfo.fLookTableCount,
+							   profileInfo.fLookTableHues,
+							   profileInfo.fLookTableSats,
+							   profileInfo.fLookTableVals,
+							   skipSat0))
 		{
 
 		TempBigEndian setEndianness (stream, profileInfo.fBigEndian);
 
 		stream.SetReadPosition (profileInfo.fLookTableOffset);
-
-		bool skipSat0 = (profileInfo.fLookTableCount ==
-						 SafeUint32Mult (profileInfo.fLookTableHues,
-										 SafeUint32Sub (profileInfo.fLookTableSats, 1),
-										 profileInfo.fLookTableVals, 3));
 
 		ReadHueSatMap (stream,
 					   fLookTable,
@@ -1857,6 +1885,8 @@ void dng_camera_profile::SetFourColorBayer ()
 	fForwardMatrix1.Clear ();
 	fForwardMatrix2.Clear ();
 	fForwardMatrix3.Clear ();
+
+	ClearFingerprint ();
 	
 	}
 
@@ -2046,6 +2076,8 @@ void dng_camera_profile::SetProfileGainTableMap
 	{
 	
 	fProfileGainTableMap = gainTableMap;
+
+	ClearFingerprint ();
 	
 	}
 
@@ -2119,6 +2151,8 @@ void dng_camera_profile::SetMaskedRGBTables
 	{
 	
 	fMaskedRGBTables = maskedRGBTables;
+
+	ClearFingerprint ();
 	
 	}
 
@@ -2129,6 +2163,8 @@ void dng_camera_profile::SetMaskedRGBTables
 	{
 	
 	fMaskedRGBTables.reset (maskedRGBTables.Release ());
+
+	ClearFingerprint ();
 	
 	}
 

@@ -46,7 +46,7 @@ static void DecodeDelta8 (uint8 *dPtr,
 						  uint32 channels)
 	{
 	
-	const uint32 dRowStep = cols * channels;
+	const uint32 dRowStep = SafeUint32Mult (cols, channels);
 	
 	for (uint32 row = 0; row < rows; row++)
 		{
@@ -77,7 +77,7 @@ static void DecodeDelta16 (uint16 *dPtr,
 						   uint32 channels)
 	{
 	
-	const uint32 dRowStep = cols * channels;
+	const uint32 dRowStep = SafeUint32Mult (cols, channels);
 	
 	for (uint32 row = 0; row < rows; row++)
 		{
@@ -108,7 +108,7 @@ static void DecodeDelta32 (uint32 *dPtr,
 						   uint32 channels)
 	{
 	
-	const uint32 dRowStep = cols * channels;
+	const uint32 dRowStep = SafeUint32Mult (cols, channels);
 	
 	for (uint32 row = 0; row < rows; row++)
 		{
@@ -241,9 +241,11 @@ static void DecodeFPDelta (uint8 *input,
 						   int32 bytesPerSample)
 	{
 	
-	DecodeDeltaBytes (input, cols * bytesPerSample, channels);
+	DecodeDeltaBytes (input,
+					  SafeInt32Mult (cols, bytesPerSample),
+					  channels);
 	
-	int32 rowIncrement = cols * channels;
+	int32 rowIncrement = SafeInt32Mult (cols, channels);
 	
 	if (bytesPerSample == 2)
 		{
@@ -270,10 +272,12 @@ static void DecodeFPDelta (uint8 *input,
 		
 	else if (bytesPerSample == 3)
 		{
+
+		const int32 rowIncrement2 = SafeInt32Mult (rowIncrement, 2);
 		
 		const uint8 *input0 = input;
 		const uint8 *input1 = input + rowIncrement;
-		const uint8 *input2 = input + rowIncrement * 2;
+		const uint8 *input2 = input + rowIncrement2;
 		
 		for (int32 col = 0; col < rowIncrement; ++col)
 			{
@@ -288,19 +292,25 @@ static void DecodeFPDelta (uint8 *input,
 			
 		}
 		
-	else
+	// CR-4209035: keep four-byte FP samples explicit so malformed integer
+	// semantic masks cannot fall into the historical default branch.
+
+	else if (bytesPerSample == 4)
 		{
+
+		const int32 rowIncrement2 = SafeInt32Mult (rowIncrement, 2);
+		const int32 rowIncrement3 = SafeInt32Mult (rowIncrement, 3);
 		
 		#if qDNGBigEndian
 		const uint8 *input0 = input;
 		const uint8 *input1 = input + rowIncrement;
-		const uint8 *input2 = input + rowIncrement * 2;
-		const uint8 *input3 = input + rowIncrement * 3;
+		const uint8 *input2 = input + rowIncrement2;
+		const uint8 *input3 = input + rowIncrement3;
 		#else
 		const uint8 *input3 = input;
 		const uint8 *input2 = input + rowIncrement;
-		const uint8 *input1 = input + rowIncrement * 2;
-		const uint8 *input0 = input + rowIncrement * 3;
+		const uint8 *input1 = input + rowIncrement2;
+		const uint8 *input0 = input + rowIncrement3;
 		#endif
 		
 		for (int32 col = 0; col < rowIncrement; ++col)
@@ -316,6 +326,13 @@ static void DecodeFPDelta (uint8 *input,
 			}
 			
 		}
+
+	else
+		{
+
+		ThrowBadFormat ();
+
+		}
 		
 	}	
 						
@@ -323,8 +340,12 @@ static void DecodeFPDelta (uint8 *input,
 
 bool DecodePackBits (dng_stream &stream,
 					 uint8 *dPtr,
-					 int32 dstCount)
+					 uint32 dstCount)
 	{
+
+	// CR-4208475 U-M1: Track the remaining output as unsigned and check each
+	// run against it before consuming the run, so outputs of 2 GiB or more
+	// are decoded completely instead of being skipped as a negative count.
 
 	while (dstCount > 0)
 		{
@@ -334,32 +355,32 @@ bool DecodePackBits (dng_stream &stream,
 		if (runCount >= 0)
 			{
 			
-			++runCount;
-			
-			dstCount -= runCount;
+			const uint32 literalCount = (uint32) runCount + 1;
 
-			if (dstCount < 0)
+			if (literalCount > dstCount)
 				return false;
+
+			dstCount -= literalCount;
 				
-			stream.Get (dPtr, runCount);
+			stream.Get (dPtr, literalCount);
 			
-			dPtr += runCount;
+			dPtr += literalCount;
 			
 			}
 			
 		else
 			{
 			
-			runCount = -runCount + 1;
+			uint32 repeatCount = (uint32) (-runCount) + 1;
 
-			dstCount -= runCount;
-
-			if (dstCount < 0)
+			if (repeatCount > dstCount)
 				return false;
+
+			dstCount -= repeatCount;
 				
 			uint8 x = stream.Get_uint8 ();
 			
-			while (runCount--)
+			while (repeatCount--)
 				{
 				
 				*(dPtr++) = x;
@@ -541,32 +562,24 @@ bool dng_lzw_expander::GetCodeWord (int32 &code)
 		if (fByteOffset >= fSrcCount)
 			return false;
 
-		// Buffer a long word
-		
+		// Buffer up to 4 bytes, zero-filling past end.
+
 		const uint8 *ptr = fSrcPtr + fByteOffset;
 
-		#if qDNGBigEndian
+		uint32 avail = fSrcCount - fByteOffset;
 
-		fBitBuffer = *((const uint32 *) ptr);
+		uint32 b0 = (avail > 0) ? ptr [0] : 0;
+		uint32 b1 = (avail > 1) ? ptr [1] : 0;
+		uint32 b2 = (avail > 2) ? ptr [2] : 0;
+		uint32 b3 = (avail > 3) ? ptr [3] : 0;
 
-		#else
-		
-			{
-			
-			uint32 b0 = ptr [0];
-			uint32 b1 = ptr [1];
-			uint32 b2 = ptr [2];
-			uint32 b3 = ptr [3];
-			
-			fBitBuffer = (((((b0 << 8) | b1) << 8) | b2) << 8) | b3;
-			
-			}
-
-		#endif
+		fBitBuffer = (((((b0 << 8) | b1) << 8) | b2) << 8) | b3;
 
 		fBitBufferCount = 32;
-		
-		fByteOffset += 4;
+
+		uint32 consumed = Min_uint32 (avail, 4);
+
+		fByteOffset += consumed;
 
 		// Number of additional bits we need
 		
@@ -599,6 +612,11 @@ bool dng_lzw_expander::Expand (const uint8 *sPtr,
 		{
 		return false;
 		}
+
+	if (dCount == 0)
+		{
+		return true;
+		}
 	
 	void *dStartPtr = dPtr;
 	
@@ -629,8 +647,13 @@ bool dng_lzw_expander::Expand (const uint8 *sPtr,
 			}
 		while (code == kResetCode);
 		
-		if (code == kEndCode) 
-			return true;
+		// CR-4209034: EndCode is success only after the requested output has
+		// been produced; otherwise stale destination bytes can become pixels.
+
+		if (code == kEndCode)
+			{
+			return dCount == 0;
+			}
 		
 		if (code > kEndCode) 
 			return false;
@@ -654,8 +677,13 @@ bool dng_lzw_expander::Expand (const uint8 *sPtr,
 			if (code == kResetCode) 
 				break;
 			
-			if (code == kEndCode) 
-				return true;
+			// CR-4209034: the same full-output rule applies after the LZW
+			// table is active.
+
+			if (code == kEndCode)
+				{
+				return dCount == 0;
+				}
 			
 			const int32 inCode = code;
 
@@ -810,6 +838,19 @@ static void ReorderSubTileBlocks (dng_host &host,
 								  dng_pixel_buffer &buffer,
 								  AutoPtr<dng_memory_block> &tempBuffer)
 	{
+
+	// CR-4208475 U-H1: Each block row below is copied as one contiguous run
+	// of interleaved samples, which assumes a chunky layout. Any other
+	// layout (for example a row-interleaved one) could leave part of every
+	// temp-buffer row unwritten before the whole buffer is copied back, so
+	// reject it before allocating.
+
+	if (buffer.fPlanes != 1 &&
+		(buffer.fColStep   != (int32) buffer.fPlanes ||
+		 buffer.fPlaneStep != 1))
+		{
+		ThrowBadFormat ();
+		}
 	
 	uint32 tempBufferSize = ComputeBufferSize (buffer.fPixelType,
 											   buffer.fArea.Size (),
@@ -825,17 +866,33 @@ static void ReorderSubTileBlocks (dng_host &host,
 	
 	uint32 blockRows = ifd.fSubTileBlockRows;
 	uint32 blockCols = ifd.fSubTileBlockCols;
+
+	// CR-4209037: reordering copies the whole temp buffer back, so reject
+	// layouts that would leave clipped strip rows or block remainders unwritten.
+
+	if (blockRows == 0 ||
+		blockCols == 0 ||
+		(buffer.fArea.H () % blockRows) != 0 ||
+		(buffer.fArea.W () % blockCols) != 0)
+		{
+		ThrowBadFormat ();
+		}
 	
 	uint32 rowBlocks = buffer.fArea.H () / blockRows;
 	uint32 colBlocks = buffer.fArea.W () / blockCols;
 	
-	int32 rowStep = buffer.fRowStep * buffer.fPixelSize;
-	int32 colStep = buffer.fColStep * buffer.fPixelSize;
-	
-	int32 rowBlockStep = rowStep * blockRows;
-	int32 colBlockStep = colStep * blockCols;
-	
-	uint32 blockColBytes = blockCols * buffer.fPlanes * buffer.fPixelSize;
+	int32 rowStep = SafeInt32Mult (buffer.fRowStep,
+								   (int32) buffer.fPixelSize);
+
+	int32 colStep = SafeInt32Mult (buffer.fColStep,
+								   (int32) buffer.fPixelSize);
+
+	int32 rowBlockStep = SafeInt32Mult (rowStep, (int32) blockRows);
+	int32 colBlockStep = SafeInt32Mult (colStep, (int32) blockCols);
+
+	uint32 blockColBytes = SafeUint32Mult (blockCols,
+										   buffer.fPlanes,
+										   buffer.fPixelSize);
 	
 	const uint8 *s0 = (const uint8 *) buffer.fData;
 		  uint8 *d0 = tempBuffer->Buffer_uint8 ();
@@ -927,6 +984,10 @@ class dng_image_spooler: public dng_spooler,
 			
 		virtual void Spool (const void *data,
 							uint32 count);
+
+		// CR-4208475 S-H1: require every decoded byte to reach the image.
+
+		void Finish ();
 							
 	};
 
@@ -957,14 +1018,36 @@ dng_image_spooler::dng_image_spooler (dng_host &host,
 	
 	{
 	
-	uint32 bytesPerRow = fTileArea.W () * fPlanes * (uint32) sizeof (uint16);
+	uint32 bytesPerRow = SafeUint32Mult (fTileArea.W (),
+										 fPlanes,
+										 (uint32) sizeof (uint16));
 
-	DNG_REQUIRE (bytesPerRow > 0, "Bad bytesPerRow in dng_image_spooler");
-	
+	DNG_REQUIRE (bytesPerRow > 0,
+				 "Bad bytesPerRow in dng_image_spooler");
+
+	// CR-4208475 N-M1: sibling of the CR-4209037 ReorderSubTileBlocks guard.
+	// Reject zero fSubTileBlockRows here so the rounding division below
+	// cannot trigger undefined behavior on read paths that bypass
+	// dng_ifd::IsValidDNG.
+
+	if (ifd.fSubTileBlockRows == 0)
+		{
+		ThrowBadFormat ();
+		}
+
+	// CR-4208475 U-L6: A block taller than this tile can never be complete,
+	// and the Pin below would then size the strip from the file's block
+	// rows rather than the tile.
+
+	if (ifd.fSubTileBlockRows > fTileArea.H ())
+		{
+		ThrowBadFormat ();
+		}
+
 	uint32 stripLength = Pin_uint32 (ifd.fSubTileBlockRows,
 									 fBlock.LogicalSize () / bytesPerRow,
 									 fTileArea.H ());
-									
+
 	stripLength = stripLength / ifd.fSubTileBlockRows
 							  * ifd.fSubTileBlockRows;
 	
@@ -974,7 +1057,7 @@ dng_image_spooler::dng_image_spooler (dng_host &host,
 	fBuffer = (uint8 *) fBlock.Buffer ();
 	
 	fBufferCount = 0;
-	fBufferSize	 = bytesPerRow * stripLength;
+	fBufferSize	 = SafeUint32Mult (bytesPerRow, stripLength);
 				  
 	}
 
@@ -1044,14 +1127,28 @@ void dng_image_spooler::Spool (const void *data,
 			
 			fBufferCount = 0;
 			
-			fBufferSize = fTileStrip.W () *
-						  fTileStrip.H () *
-						  fPlanes * (uint32) sizeof (uint16);
+			fBufferSize = SafeUint32Mult (fTileStrip.W (),
+										  fTileStrip.H (),
+										  fPlanes,
+										  (uint32) sizeof (uint16));
 	
 			}
 
 		}
 	
+	}
+
+/*****************************************************************************/
+
+void dng_image_spooler::Finish ()
+	{
+
+	if (fBufferCount != 0 ||
+		fTileStrip.t != fTileArea.b)
+		{
+		ThrowBadFormat ();
+		}
+
 	}
 
 /*****************************************************************************/
@@ -1069,6 +1166,42 @@ dng_read_image::dng_read_image ()
 dng_read_image::~dng_read_image ()
 	{
 	
+	}
+
+/*****************************************************************************/
+
+static uint8 ReverseBits8 (uint8 x)
+	{
+
+	x = (uint8) (((x & 0x55) << 1) | ((x & 0xAA) >> 1));
+	x = (uint8) (((x & 0x33) << 2) | ((x & 0xCC) >> 2));
+	x = (uint8) (((x & 0x0F) << 4) | ((x & 0xF0) >> 4));
+
+	return x;
+
+	}
+
+/*****************************************************************************/
+
+static void ApplyFillOrder (uint8 *data,
+							uint32 count,
+							uint32 fillOrder)
+	{
+
+	// CR-4208575: Some uncompressed TIFFs store samples with FillOrder=2.
+	// Normalize the byte stream before interpreting the samples so later
+	// rendering sees normal sample values instead of bit-reversed pixels.
+
+	if (fillOrder == 2)
+		{
+
+		for (uint32 j = 0; j < count; j++)
+			{
+			data [j] = ReverseBits8 (data [j]);
+			}
+
+		}
+
 	}
 
 /*****************************************************************************/
@@ -1111,7 +1244,12 @@ bool dng_read_image::ReadUncompressed (dng_host &host,
 		
 		}
 	
-	uint32 bitDepth = ifd.fBitsPerSample [plane];
+	// CR-4208475 U-L4: The bits-per-sample array holds kMaxSamplesPerPixel
+	// entries, but plane can be larger for multi-channel TIFFs. The reader
+	// requires every plane to share entry 0's depth, as allocation and the
+	// compressed decoders already assume.
+
+	uint32 bitDepth = ifd.fBitsPerSample [0];
 	
 	uint32 pixelType = ttUndefined;
 	
@@ -1121,6 +1259,10 @@ bool dng_read_image::ReadUncompressed (dng_host &host,
 		pixelType = ttByte;
 				
 		stream.Get (uncompressedBuffer->Buffer (), samplesPerTile);
+
+		ApplyFillOrder (uncompressedBuffer->Buffer_uint8 (),
+						samplesPerTile,
+						ifd.fFillOrder);
 		
 		}
 		
@@ -1176,15 +1318,22 @@ bool dng_read_image::ReadUncompressed (dng_host &host,
 		{
 		
 		pixelType = ttShort;
+
+		const uint32 byteCount = SafeUint32Mult (samplesPerTile, 2);
 		
-		stream.Get (uncompressedBuffer->Buffer (), samplesPerTile * 2);
+		stream.Get (uncompressedBuffer->Buffer (),
+					byteCount);
+
+		ApplyFillOrder (uncompressedBuffer->Buffer_uint8 (),
+						byteCount,
+						ifd.fFillOrder);
 		
 		if (stream.SwapBytes ())
 			{
 			
 			DoSwapBytes16 ((uint16 *) uncompressedBuffer->Buffer (),
 						   samplesPerTile);
-						
+					
 			}
 				
 		}
@@ -1193,15 +1342,22 @@ bool dng_read_image::ReadUncompressed (dng_host &host,
 		{
 		
 		pixelType = image.PixelType ();
+
+		const uint32 byteCount = SafeUint32Mult (samplesPerTile, 4);
 		
-		stream.Get (uncompressedBuffer->Buffer (), samplesPerTile * 4);
+		stream.Get (uncompressedBuffer->Buffer (),
+					byteCount);
+
+		ApplyFillOrder (uncompressedBuffer->Buffer_uint8 (),
+						byteCount,
+						ifd.fFillOrder);
 		
 		if (stream.SwapBytes ())
 			{
 			
 			DoSwapBytes32 ((uint32 *) uncompressedBuffer->Buffer (),
 						   samplesPerTile);
-						
+					
 			}
 				
 		}
@@ -1339,6 +1495,10 @@ bool dng_read_image::ReadUncompressed (dng_host &host,
 							 pixelType,
 							 ifd.fPlanarConfiguration, 
 							 uncompressedBuffer->Buffer ());
+
+	DecodePredictor (host,
+					 ifd,
+					 buffer);
 	
 	if (ifd.fSampleBitShift)
 		{
@@ -1749,11 +1909,26 @@ bool dng_read_image::ReadLosslessJPEG (dng_host &host,
 	dng_safe_uint32 bytesPerRow =
 		(dng_safe_uint32 (tileArea.W ()) * planes *
 		 static_cast<uint32> (sizeof (uint16)));
-	
+
+	// CR-4208475 N-M1: sibling of the CR-4209037 ReorderSubTileBlocks guard.
+
+	if (ifd.fSubTileBlockRows == 0)
+		{
+		ThrowBadFormat ();
+		}
+
+	// CR-4208475 U-L6: Reject blocks taller than the area being decoded,
+	// before the Pin below sizes the buffer from the file's block rows.
+
+	if (ifd.fSubTileBlockRows > tileArea.H ())
+		{
+		ThrowBadFormat ();
+		}
+
 	uint32 rowsPerStrip = Pin_uint32 (ifd.fSubTileBlockRows,
 									  kImageBufferSize / bytesPerRow.Get (),
 									  tileArea.H ());
-									  
+
 	rowsPerStrip = rowsPerStrip / ifd.fSubTileBlockRows
 								* ifd.fSubTileBlockRows;
 									  
@@ -1801,6 +1976,8 @@ bool dng_read_image::ReadLosslessJPEG (dng_host &host,
 						  bug16,
 						  tileOffset + tileByteCount);
 
+	spooler.Finish ();
+
 	return true;
 	
 	}
@@ -1825,6 +2002,18 @@ bool dng_read_image::ReadJXL (dng_host &host,
 	decoder.fNeedImage       = true;
 	decoder.fUsePixelBuffer  = true;
 	decoder.fUseSingleThread = usingMultipleThreads;
+
+	decoder.fValidatePixelBuffer = true;
+
+	decoder.fExpectedPixelBufferSize	  = tileArea.Size ();
+	decoder.fExpectedPixelBufferPlanes   = image.Planes ();
+	decoder.fExpectedPixelBufferPixelType = image.PixelType ();
+
+	decoder.fExpectedPixelBufferByteCount =
+		ComputeBufferSize (image.PixelType (),
+						   tileArea.Size (),
+						   image.Planes (),
+						   padNone);
 		
 	if (!jxlCompressedRawBitStream)
 		{
@@ -1896,11 +2085,57 @@ bool dng_read_image::CanReadTile (const dng_ifd &ifd)
 			
 			if (ifd.fSampleFormat [0] == sfFloatingPoint)
 				{
+
+				if (ifd.fPredictor != cpNullPredictor ||
+					ifd.fFillOrder != 1)
+					{
+					return false;
+					}
 				
 				return (ifd.fBitsPerSample [0] == 16 ||
 						ifd.fBitsPerSample [0] == 24 ||
 						ifd.fBitsPerSample [0] == 32);
 						
+				}
+
+			// CR-4208575: Some writers preserve horizontal predictor data in
+			// otherwise uncompressed TIFFs. Treat the predictor as part of the
+			// sample encoding instead of displaying the deltas as image data.
+
+			if (ifd.fPredictor != cpNullPredictor		   &&
+				ifd.fPredictor != cpHorizontalDifference   &&
+				ifd.fPredictor != cpHorizontalDifferenceX2 &&
+				ifd.fPredictor != cpHorizontalDifferenceX4)
+				{
+				return false;
+				}
+
+			if (ifd.fPredictor != cpNullPredictor &&
+				ifd.fBitsPerSample [0] != 8	 &&
+				ifd.fBitsPerSample [0] != 16 &&
+				ifd.fBitsPerSample [0] != 32)
+				{
+				return false;
+				}
+
+			if (ifd.fPredictor != cpNullPredictor &&
+				ifd.fPlanarConfiguration == pcRowInterleaved)
+				{
+				return false;
+				}
+
+			if (ifd.fFillOrder != 1 &&
+				ifd.fFillOrder != 2)
+				{
+				return false;
+				}
+
+			if (ifd.fFillOrder == 2 &&
+				ifd.fBitsPerSample [0] != 8	 &&
+				ifd.fBitsPerSample [0] != 16 &&
+				ifd.fBitsPerSample [0] != 32)
+				{
+				return false;
 				}
 				
 			return ifd.fBitsPerSample [0] >= 8 &&
@@ -2057,7 +2292,10 @@ void dng_read_image::ByteSwapBuffer (dng_host & /* host */,
 									 dng_pixel_buffer &buffer)
 	{
 	
-	uint32 pixels = buffer.fRowStep * buffer.fArea.H ();
+	DNG_REQUIRE (buffer.fArea.H () == 0 || buffer.fRowStep > 0,
+				 "buffer.fRowStep");
+
+	uint32 pixels = SafeUint32Mult ((uint32) buffer.fRowStep, buffer.fArea.H ());
 	
 	switch (buffer.fPixelSize)
 		{
@@ -2182,6 +2420,110 @@ void dng_read_image::DecodePredictor (dng_host & /* host */,
 							
 /*****************************************************************************/
 
+// CR-4209661 T-M3: Inflate a zlib stream without storing its output, and
+// return the same status that uncompress () would return for a destination
+// buffer of outputLimit bytes. totalOut receives the number of bytes the
+// stream produced (at most outputLimit). The CR-4209182 edge-strip retry
+// uses this to confirm that a full-height stored strip really expands to
+// its full size before allocating a buffer sized by the nominal
+// (file-controlled) RowsPerStrip. Output goes into a small reused scratch
+// buffer and is discarded.
+
+static int InflateWithoutStorage (dng_host &host,
+								  const uint8 *input,
+								  uint32 inputSize,
+								  uint32 outputLimit,
+								  uint64 &totalOut)
+	{
+
+	totalOut = 0;
+
+	z_stream zs;
+
+	memset (&zs, 0, sizeof (zs));
+
+	int err = inflateInit (&zs);
+
+	if (err != Z_OK)
+		{
+		return err;
+		}
+
+	// Ensure inflateEnd runs even if the abort sniffer throws.
+
+	struct inflate_end_guard
+		{
+
+		z_stream &fStream;
+
+		explicit inflate_end_guard (z_stream &zStream)
+			:	fStream (zStream)
+			{
+			}
+
+		~inflate_end_guard ()
+			{
+			(void) inflateEnd (&fStream);
+			}
+
+		} guard (zs);
+
+	uint8 scratch [16384];
+
+	zs.next_in	 = (Bytef *) input;
+	zs.avail_in	 = inputSize;
+	zs.avail_out = 0;
+
+	uint32 left = outputLimit;
+
+	// Mirror uncompress (): keep calling inflate while it reports progress,
+	// offering at most outputLimit bytes of (discarded) output in total.
+
+	do
+		{
+
+		if (zs.avail_out == 0)
+			{
+
+			host.SniffForAbort ();
+
+			uint32 chunk = Min_uint32 (left, (uint32) sizeof (scratch));
+
+			zs.next_out	 = scratch;
+			zs.avail_out = chunk;
+
+			left -= chunk;
+
+			}
+
+		err = inflate (&zs, Z_NO_FLUSH);
+
+		}
+	while (err == Z_OK);
+
+	totalOut = (uint64) zs.total_out;
+
+	if (err == Z_STREAM_END)
+		{
+		return Z_OK;
+		}
+
+	if (err == Z_NEED_DICT)
+		{
+		return Z_DATA_ERROR;
+		}
+
+	if (err == Z_BUF_ERROR && (left != 0 || zs.avail_out != 0))
+		{
+		return Z_DATA_ERROR;
+		}
+
+	return err;
+
+	}
+
+/*****************************************************************************/
+
 void dng_read_image::ReadTile (dng_host &host,
 							   const dng_ifd &ifd,
 							   dng_stream &stream,
@@ -2208,12 +2550,66 @@ void dng_read_image::ReadTile (dng_host &host,
 			// Figure out uncompressed size.
 
 			dng_safe_uint32 bytesPerSample = (ifd.fBitsPerSample [0] >> 3);
-			
+
+			const bool floatingPointPredictor =
+				ifd.fPredictor == cpFloatingPoint	||
+				ifd.fPredictor == cpFloatingPointX2 ||
+				ifd.fPredictor == cpFloatingPointX4;
+
+			// CR-4209035: FP predictor byte shuffling assumes float samples;
+			// reject mismatched integer encodings before decoding.
+
+			if (floatingPointPredictor &&
+				ifd.fSampleFormat [0] != sfFloatingPoint)
+				{
+				ThrowBadFormat ();
+				}
+
 			dng_safe_uint32 sampleCount = (dng_safe_uint32 (planes)		   * 
 										   dng_safe_uint32 (tileArea.W ()) * 
 										   dng_safe_uint32 (tileArea.H ()));
-			
+
 			dng_safe_uint32 uncompressedSize = sampleCount * bytesPerSample;
+
+			// CR-4208475 U-M1: This PackBits decoder produces at most 129
+			// bytes from 2 input bytes (it treats -128 as a 129-byte run),
+			// so a tile that claims more than 65 times its stored size can
+			// never decode completely. Reject it before allocating.
+
+			if (ifd.fCompression == ccPackBits &&
+				(uint64) uncompressedSize.Get () >
+					(uint64) tileByteCount * 65u)
+				{
+				ThrowBadFormat ();
+				}
+
+			// CR-4208475 U-L6: Likewise for LZW. Each code is at least 9 bits
+			// and expands to at most its table depth, which the 4096-entry
+			// table limits to 4096 bytes. So a tile decodes to at most 4096
+			// bytes per complete 9-bit code, plus one partial code.
+
+			if (ifd.fCompression == ccLZW &&
+				(uint64) uncompressedSize.Get () >
+					((uint64) tileByteCount * 8u / 9u + 1u) * 4096u)
+				{
+				ThrowBadFormat ();
+				}
+
+			// CR-4208475 U-L6: And for Deflate, which expands each input byte
+			// to at most 1032 bytes (two 1-bit codes per 258-byte match). The
+			// decode below must produce the full size to succeed, so this
+			// rejects only tiles that would fail anyway, before allocating.
+			// The T-M3 retry still verifies its own, larger, allocation.
+
+			if ((ifd.fCompression == ccDeflate ||
+				 ifd.fCompression == ccOldDeflate) &&
+				(uint64) uncompressedSize.Get () >
+					(uint64) tileByteCount * 1032u + 258u)
+				{
+				ThrowBadFormat ();
+				}
+
+			bool decodedFullTile = false;
 
 			// Setup pixel buffer to hold uncompressed data.
 			
@@ -2261,9 +2657,7 @@ void dng_read_image::ReadTile (dng_host &host,
 			// If we are using the floating point predictor, we need an extra
 			// buffer row.
 			
-			if (ifd.fPredictor == cpFloatingPoint	||
-				ifd.fPredictor == cpFloatingPointX2 ||
-				ifd.fPredictor == cpFloatingPointX4)
+			if (floatingPointPredictor)
 				{
 
 				bufferSize += (dng_safe_uint32 (dng_safe_int32 (buffer.fRowStep)) * 
@@ -2303,9 +2697,7 @@ void dng_read_image::ReadTile (dng_host &host,
 			
 			// If using floating point predictor, move buffer pointer to second row.
 			
-			if (ifd.fPredictor == cpFloatingPoint	||
-				ifd.fPredictor == cpFloatingPointX2 ||
-				ifd.fPredictor == cpFloatingPointX4)
+			if (floatingPointPredictor)
 				{
 				
 				buffer.fData = (uint8 *) buffer.fData +
@@ -2354,7 +2746,122 @@ void dng_read_image::ReadTile (dng_host &host,
 									  &dstLen,
 									  (const Bytef *) compressedBuffer->Buffer (),
 									  tileByteCount);
-									  
+
+				// CR-4209182: Some TIFF writers store a full-height
+				// compressed edge strip even though the visible strip area
+				// is clipped to the image bounds. Retry with the complete
+				// stored tile size, then copy only the visible area below.
+
+				if (err == Z_BUF_ERROR && !floatingPointPredictor)
+					{
+
+					dng_rect fullTileArea (tileArea);
+
+					// CR-4211050: A retry needs the nominal rectangle,
+					// not a wrapped endpoint from an oversized strip.
+
+					fullTileArea.r = SafeInt32Add
+						(fullTileArea.l, ConvertUint32ToInt32 (ifd.fTileWidth));
+
+					fullTileArea.b = SafeInt32Add
+						(fullTileArea.t, ConvertUint32ToInt32 (ifd.fTileLength));
+
+					// CR-4209661 T-M3: First inflate the full stored strip
+					// without storing its output, to learn how it ends.
+					// Only when the stream really expands to the full
+					// stored strip size is a full-strip buffer allocated
+					// and decoded, so that allocation is backed by actual
+					// compressed data rather than by the nominal
+					// (file-controlled) RowsPerStrip alone. Otherwise the
+					// resulting status feeds the unchanged error handling
+					// below, which then uses the first-pass visible output.
+
+					if (fullTileArea != tileArea)
+						{
+
+						dng_safe_uint32 fullSampleCount =
+							(dng_safe_uint32 (planes) *
+							 dng_safe_uint32 (fullTileArea.W ()) *
+							 dng_safe_uint32 (fullTileArea.H ()));
+
+						dng_safe_uint32 fullUncompressedSize =
+							fullSampleCount * bytesPerSample;
+
+						uint64 verifiedLen = 0;
+
+						err = InflateWithoutStorage
+								(host,
+								 compressedBuffer->Buffer_uint8 (),
+								 tileByteCount,
+								 fullUncompressedSize.Get (),
+								 verifiedLen);
+
+						if (err == Z_OK &&
+							verifiedLen == fullUncompressedSize.Get ())
+							{
+
+							dng_pixel_buffer fullBuffer (fullTileArea,
+														 plane,
+														 planes,
+														 pixelType,
+														 pcInterleaved,
+														 NULL);
+
+							fullBuffer.fPixelSize = bytesPerSample.Get ();
+
+							dng_safe_uint32 fullBufferSize =
+								fullUncompressedSize;
+
+							if (fullBuffer.fPixelType == ttFloat)
+								{
+								fullBufferSize =
+									Max_uint32 (fullBufferSize.Get (),
+												(fullSampleCount * 4u).Get ());
+								}
+
+							// CR-4209661 T-H2: Decode into a separate,
+							// locally owned block. The visible-area buffer
+							// still points into uncompressedBuffer, so that
+							// block must stay alive unless this decode fully
+							// succeeds.
+
+							AutoPtr<dng_memory_block> retryBuffer
+								(host.Allocate (fullBufferSize.Get ()));
+
+							fullBuffer.fData = retryBuffer->Buffer ();
+
+							uLongf fullDstLen = fullUncompressedSize.Get ();
+
+							err = uncompress ((Bytef *) fullBuffer.fData,
+											  &fullDstLen,
+											  (const Bytef *)
+												compressedBuffer->Buffer (),
+											  tileByteCount);
+
+							if (err == Z_OK &&
+								fullDstLen == fullUncompressedSize.Get ())
+								{
+
+								buffer = fullBuffer;
+								sampleCount = fullSampleCount;
+								uncompressedSize = fullUncompressedSize;
+								dstLen = fullDstLen;
+								decodedFullTile = true;
+
+								// Transfer ownership only after buffer has
+								// been rebound to the retry block.
+
+								uncompressedBuffer.Reset
+									(retryBuffer.Release ());
+
+								}
+
+							}
+
+						}
+
+					}
+
 				if (err != Z_OK)
 					{
 					
@@ -2387,9 +2894,7 @@ void dng_read_image::ReadTile (dng_host &host,
 				
 			// The floating point predictor is byte order independent.
 			
-			if (ifd.fPredictor == cpFloatingPoint	||
-				ifd.fPredictor == cpFloatingPointX2 ||
-				ifd.fPredictor == cpFloatingPointX4)
+			if (floatingPointPredictor)
 				{
 				
 				int32 xFactor = 1;
@@ -2403,6 +2908,26 @@ void dng_read_image::ReadTile (dng_host &host,
 					{
 					xFactor = 4;
 					}
+
+				// CR-4209661 T-H5: DecodeFPDelta only decodes whole
+				// xFactor groups. When the tile width is not a multiple
+				// of xFactor, the encoder leaves the trailing samples raw
+				// in each row. Copy those raw remainder bytes into the
+				// shifted destination row too; otherwise they would hold
+				// uninitialized scratch-row or stale bytes.
+
+				const uint32 decodedRowBytes =
+					(dng_safe_uint32 (tileArea.W () / (uint32) xFactor) *
+					 dng_safe_uint32 (planes) *
+					 (uint32) xFactor *
+					 bytesPerSample).Get ();
+
+				const uint32 rowBytes =
+					(dng_safe_uint32 (tileArea.W ()) *
+					 dng_safe_uint32 (planes) *
+					 bytesPerSample).Get ();
+
+				const uint32 remainderBytes = rowBytes - decodedRowBytes;
 				
 				for (int32 row = tileArea.t; row < tileArea.b; row++)
 					{
@@ -2415,6 +2940,15 @@ void dng_read_image::ReadTile (dng_host &host,
 								   tileArea.W () / xFactor,
 								   planes		 * xFactor,
 								   bytesPerSample.Get ());
+
+					if (remainderBytes)
+						{
+
+						memcpy (dstPtr + decodedRowBytes,
+								srcPtr + decodedRowBytes,
+								remainderBytes);
+
+						}
 					
 					}
 				
@@ -2510,6 +3044,11 @@ void dng_read_image::ReadTile (dng_host &host,
 				}
 			
 			// Save the data.
+
+			if (decodedFullTile)
+				{
+				buffer.fArea = tileArea;
+				}
 			
 			image.Put (buffer);
 			
@@ -2899,10 +3438,18 @@ void dng_read_tiles_task::ProcessTask (uint32 tileIndex,
 	if (fLossyTileDigest)
 		{
 
-		dng_md5_printer printer;
+		dng_md5_direct_printer printer;
 
-		printer.Process (compressedBuffer->Buffer (),
-						 byteCount);
+		// CR-4208475 R-L1: For a lossy image the tile bytes live in
+		// fLossyImage->fData [tileIndex]; compressedBuffer is only allocated
+		// when fLossyImage is null (see Process). Select the same buffer used
+		// to build tileStream below, or this dereferences an empty shared_ptr
+		// when a caller requests both a lossy image and a tile digest.
+
+		printer.ProcessPtr (fLossyImage
+								? fLossyImage->fData [tileIndex]->Buffer ()
+								: compressedBuffer->Buffer (),
+							byteCount);
 
 		fLossyTileDigest [tileIndex] = printer.Result ();
 
@@ -2984,6 +3531,12 @@ class dng_interleave_task : public dng_area_task
 			,	fEncode    (encode)
 			
 			{
+
+			// CR-4209661 T-H3: Factors are used as divisors and strides
+			// below, so they must be strictly positive.
+
+			DNG_REQUIRE (fRowFactor >= 1 && fColFactor >= 1,
+						 "Invalid interleave factor");
 			
 			if (fRowFactor >= (int32) fSrcImage.Bounds ().H ())
 				{
@@ -3027,15 +3580,17 @@ void dng_interleave_task::Start (uint32 threadCount,
 								 dng_abort_sniffer * /* sniffer */)
 	{
 	
-	uint32 srcBufferSize = ((tileSize.h + fColFactor - 1) / fColFactor) *
-						   ((tileSize.v + fRowFactor - 1) / fRowFactor) *
-						   fDstImage.PixelSize () *
-						   fDstImage.Planes ();
-						   
-	uint32 dstBufferSize = tileSize.h *
-						   tileSize.v *
-						   fDstImage.PixelSize () *
-						   fDstImage.Planes ();
+	uint32 srcBufferSize =
+		SafeUint32Mult ((tileSize.h + fColFactor - 1) / fColFactor,
+						(tileSize.v + fRowFactor - 1) / fRowFactor,
+						fDstImage.PixelSize (),
+						fDstImage.Planes ());
+
+	uint32 dstBufferSize =
+		SafeUint32Mult ((uint32) tileSize.h,
+						(uint32) tileSize.v,
+						fDstImage.PixelSize (),
+						fDstImage.Planes ());
 	
 	for (uint32 threadIndex = 0; threadIndex < threadCount; threadIndex++)
 		{
@@ -3062,7 +3617,8 @@ void dng_interleave_task::Process (uint32 threadIndex,
 	dstBuffer.fPlanes    = fDstImage.Planes ();
 	dstBuffer.fPlaneStep = 1;
 	dstBuffer.fColStep   = dstBuffer.fPlaneStep * dstBuffer.fPlanes;
-	dstBuffer.fRowStep   = dstBuffer.fColStep * dstBuffer.fArea.W ();
+	dstBuffer.fRowStep   = SafeInt32Mult (dstBuffer.fColStep,
+										  (int32) dstBuffer.fArea.W ());
 	dstBuffer.fPixelType = fDstImage.PixelType ();
 	dstBuffer.fPixelSize = fDstImage.PixelSize ();
 	dstBuffer.fData      = fDstBuffer [threadIndex]->Buffer ();
@@ -3098,7 +3654,8 @@ void dng_interleave_task::Process (uint32 threadIndex,
 			srcBuffer.fArea.b = srcBuffer.fArea.t + (tile.H () - rOffset + fRowFactor - 1) / fRowFactor;
 			srcBuffer.fArea.r = srcBuffer.fArea.l + (tile.W () - cOffset + fColFactor - 1) / fColFactor;
 			
-			srcBuffer.fRowStep = srcBuffer.fColStep * srcBuffer.fArea.W ();
+			srcBuffer.fRowStep = SafeInt32Mult (srcBuffer.fColStep,
+												(int32) srcBuffer.fArea.W ());
 			
 			if (!fEncode)
 				{
@@ -3112,8 +3669,8 @@ void dng_interleave_task::Process (uint32 threadIndex,
 			tmpBuffer.fData = dstBuffer.DirtyPixel (tile.t + rOffset,
 													tile.l + cOffset);
 													
-			tmpBuffer.fRowStep *= fRowFactor;
-			tmpBuffer.fColStep *= fColFactor;
+			tmpBuffer.fRowStep = SafeInt32Mult (tmpBuffer.fRowStep, fRowFactor);
+			tmpBuffer.fColStep = SafeInt32Mult (tmpBuffer.fColStep, fColFactor);
 			
 			if (fEncode)
 				{
@@ -3199,7 +3756,7 @@ void dng_read_image::Read (dng_host &host,
 		ThrowBadFormat ("dng_read_image::Read image too large");
 		
 		}
-	
+
 	uint32 tileIndex;
 
 	// Deal with both images that have row or column interleaving.
@@ -3207,6 +3764,27 @@ void dng_read_image::Read (dng_host &host,
 	if (ifd.fRowInterleaveFactor	> 1	||
 		ifd.fColumnInterleaveFactor > 1)
 		{
+
+		// CR-4209661 T-H3: Only IsValidDNG bounds these tag values, and
+		// TIFF and other non-DNG reads reach this code without it. A zero
+		// factor is invalid. Factors at least as large as the image
+		// dimension already mean "no interleave" in dng_interleave_task,
+		// so clamp them to that dimension before narrowing to int32,
+		// rather than letting huge values wrap negative.
+
+		if (ifd.fRowInterleaveFactor	< 1 ||
+			ifd.fColumnInterleaveFactor < 1)
+			{
+			ThrowBadFormat ();
+			}
+
+		const int32 rowFactor =
+			(int32) Min_uint32 (ifd.fRowInterleaveFactor,
+								image.Bounds ().H ());
+
+		const int32 colFactor =
+			(int32) Min_uint32 (ifd.fColumnInterleaveFactor,
+								image.Bounds ().W ());
 
 		// First, read into a full interleaved temporary image.
 		
@@ -3231,8 +3809,8 @@ void dng_read_image::Read (dng_host &host,
 		Interleave2D (host,
 					  *tempImage,
 					  image,
-					  ifd.fRowInterleaveFactor,
-					  ifd.fColumnInterleaveFactor,
+					  rowFactor,
+					  colFactor,
 					  false);
 						
 		return;
@@ -3335,14 +3913,37 @@ void dng_read_image::Read (dng_host &host,
 		
 		uint32 bytesPerPixel = TagTypeSize (ifd.PixelType ());
 		
-		uint32 bytesPerRow = SafeUint32Mult (ifd.fTileWidth, 
+		uint32 bytesPerRow = SafeUint32Mult (ifd.fTileWidth,
 											 innerSamples,
 											 bytesPerPixel);
-				
+
+		// CR-4208475 N-M1: sibling of the CR-4209037 ReorderSubTileBlocks
+		// guard.
+
+		if (ifd.fSubTileBlockRows == 0)
+			{
+			ThrowBadFormat ();
+			}
+
+		// CR-4208475 U-L6: Reject blocks taller than the effective strip or
+		// tile, which the Pin below would otherwise use to size the buffer.
+		// A strip's nominal length (up to 0xFFFFFFFF) can exceed the image,
+		// so its effective height is clipped to the image length.
+
+		const uint32 effectiveLength = ifd.fUsesStrips
+									 ? Min_uint32 (ifd.fTileLength,
+												   ifd.fImageLength)
+									 : ifd.fTileLength;
+
+		if (ifd.fSubTileBlockRows > effectiveLength)
+			{
+			ThrowBadFormat ();
+			}
+
 		subTileLength = Pin_uint32 (ifd.fSubTileBlockRows,
-									kImageBufferSize / bytesPerRow, 
+									kImageBufferSize / bytesPerRow,
 									ifd.fTileLength);
-									
+
 		subTileLength = subTileLength / ifd.fSubTileBlockRows
 									  * ifd.fSubTileBlockRows;
 									  
@@ -3458,13 +4059,24 @@ void dng_read_image::Read (dng_host &host,
 			(ifd.fCompression == ccJXL))
 			{
 			
-			lossyImage->fImageSize.h = ifd.fImageWidth;
-			lossyImage->fImageSize.v = ifd.fImageLength;
-			
-			lossyImage->fTileSize.h = ifd.fTileWidth;
-			lossyImage->fTileSize.v = ifd.fTileLength;
-			
+			// CR-4208475 R-L6: Narrow the geometry with checked conversions.
+			// A strip's nominal length (e.g., 0xFFFFFFFF for one strip) can
+			// exceed the image, so clip strip height to the image length,
+			// as dng_ifd does when counting strips. Tiles keep their nominal
+			// size, since padded tiles keep their geometry.
+
 			lossyImage->fUsesStrips = ifd.fUsesStrips;
+
+			const uint32 tileLength = ifd.fUsesStrips
+									? Min_uint32 (ifd.fTileLength,
+												  ifd.fImageLength)
+									: ifd.fTileLength;
+			
+			lossyImage->fImageSize.h = ConvertUint32ToInt32 (ifd.fImageWidth);
+			lossyImage->fImageSize.v = ConvertUint32ToInt32 (ifd.fImageLength);
+			
+			lossyImage->fTileSize.h = ConvertUint32ToInt32 (ifd.fTileWidth);
+			lossyImage->fTileSize.v = ConvertUint32ToInt32 (tileLength);
 
 			lossyImage->fData.resize (tileCount);
 						
@@ -3501,7 +4113,23 @@ void dng_read_image::Read (dng_host &host,
 	std::vector<dng_fingerprint> lossyTileDigests;
 	
 	if (lossyDigest)
+		{
+
+		// CR-4209661 T-L3: The digest hashes each tile's stored bytes,
+		// read into a buffer sized from the largest explicit tile byte
+		// count. Without explicit byte counts (e.g. uncompressed data) that
+		// buffer would be sized 0 while each tile's computed byte count is
+		// still read into it. Production callers request a digest only for
+		// lossy JPEG or JPEG XL data, which always has explicit counts.
+
+		if (!tileByteCount)
+			{
+			ThrowProgramError ("lossyDigest requires explicit tile byte counts");
+			}
+
 		lossyTileDigests.resize (tileCount);
+
+		}
 			
 	// Don't read planes we are not actually saving.
 	
@@ -3555,11 +4183,15 @@ void dng_read_image::Read (dng_host &host,
 						{
 						tilesInOrder = false;
 						}
-						
-					totalTileBytes += thisByteCount;
+
+					const uint64 tileEnd = SafeUint64Add (thisOffset,
+														  thisByteCount);
+
+					totalTileBytes = SafeUint64Add (totalTileBytes,
+													thisByteCount);
 					
 					minFileOffset = Min_uint64 (minFileOffset, thisOffset);
-					maxFileOffset = Max_uint64 (maxFileOffset, thisOffset + thisByteCount);
+					maxFileOffset = Max_uint64 (maxFileOffset, tileEnd);
 					
 					tileIndex++;
 					
@@ -3586,8 +4218,11 @@ void dng_read_image::Read (dng_host &host,
 			// And are going to read at least 90% of the bytes in the range?
 			
 			uint64 totalFileBytes = maxFileOffset - minFileOffset;
+
+			uint64 threshold = (totalFileBytes / 10) * 9 +
+							   ((totalFileBytes % 10) * 9) / 10;
 			
-			if (totalTileBytes >= totalFileBytes * 9 / 10)
+			if (totalTileBytes >= threshold)
 				{
 				
 				contiguousByteCount = totalFileBytes;
@@ -3670,8 +4305,11 @@ void dng_read_image::Read (dng_host &host,
 					
 					dng_rect tileArea = ifd.TileArea (rowIndex, colIndex);
 					
-					uint32 subTileCount = (tileArea.H () + subTileLength - 1) /
-										  subTileLength;
+					// CR-4211050: Oversized strips must still execute the
+					// visible decode, even when ceiling addition would wrap.
+
+					uint32 subTileCount =
+						SafeUint32DivideUp (tileArea.H (), subTileLength);
 										  
 					for (uint32 subIndex = 0; subIndex < subTileCount; subIndex++)
 						{
@@ -3680,10 +4318,14 @@ void dng_read_image::Read (dng_host &host,
 					
 						dng_rect subArea (tileArea);
 						
-						subArea.t = tileArea.t + subIndex * subTileLength;
+						subArea.t = SafeInt32Add
+							(tileArea.t,
+							 ConvertUint32ToInt32
+								(SafeUint32Mult (subIndex, subTileLength)));
 						
-						subArea.b = Min_int32 (subArea.t + subTileLength,
-											   tileArea.b);
+						subArea.b = (int32) Min_uint64
+							((uint64) subArea.t + subTileLength,
+							 (uint64) tileArea.b);
 						
 						uint32 subByteCount;
 						
@@ -3715,10 +4357,10 @@ void dng_read_image::Read (dng_host &host,
 							if (lossyDigest)
 								{
 								
-								dng_md5_printer printer;
+								dng_md5_direct_printer printer;
 								
-								printer.Process (compressedBuffer->Buffer (),
-												 subByteCount);
+								printer.ProcessPtr (compressedBuffer->Buffer (),
+													subByteCount);
 												 
 								lossyTileDigests [tileIndex] = printer.Result ();
 								
@@ -3759,29 +4401,43 @@ void dng_read_image::Read (dng_host &host,
 		if (fJPEGTables.Get ())
 			{
 			
-			dng_md5_printer printer;
+			dng_md5_direct_printer printer;
 			
-			printer.Process (fJPEGTables->Buffer	  (),
-							 fJPEGTables->LogicalSize ());
+			printer.ProcessPtr (fJPEGTables->Buffer		 (),
+								fJPEGTables->LogicalSize ());
 							 
 			lossyTileDigests.push_back (printer.Result ());
 			
 			}
 			
-		dng_md5_printer printer2;
+		dng_md5_direct_printer printer2;
 
 		for (const auto &digest : lossyTileDigests)
-			printer2.Process (digest.data,
-							  uint32 (sizeof (digest.data)));
+			printer2.Process (digest);
 							  
 		*lossyDigest = printer2.Result ();
 		
 		}
 		
 	// Keep the JPEG table in the jpeg image, if any.
+
+	// CR-4209661 T-L4: lossyImage is declared as the base class, so check
+	// its actual type before transferring JPEG tables into it, rather than
+	// assuming the caller supplied a dng_jpeg_image.
 	
 	if (lossyImage && fJPEGTables.Get ())
-		((dng_jpeg_image *) lossyImage)->fJPEGTables.Reset (fJPEGTables.Release ());	
+		{
+
+		dng_jpeg_image *jpegImage = dynamic_cast<dng_jpeg_image *> (lossyImage);
+
+		if (!jpegImage)
+			{
+			ThrowProgramError ("JPEG tables require a dng_jpeg_image");
+			}
+
+		jpegImage->fJPEGTables.Reset (fJPEGTables.Release ());
+
+		}
 
 	}
 

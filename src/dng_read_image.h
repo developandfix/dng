@@ -31,7 +31,7 @@
 
 bool DecodePackBits (dng_stream &stream,
 					 uint8 *dPtr,
-					 int32 dstCount);
+					 uint32 dstCount);
 
 /*****************************************************************************/
 

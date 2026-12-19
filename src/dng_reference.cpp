@@ -1035,11 +1035,17 @@ void RefRepeatArea8 (const uint8 *sPtr,
 					 uint32 phaseH)
 	{
 	
-	const uint8 *sPtr0 = sPtr + phaseV * rowStep +
-								phaseH * colStep;
-								 
-	int32 backStepV = (repeatV - 1) * rowStep;
-	int32 backStepH = (repeatH - 1) * colStep;
+	// CR-4208475 U-L8: Promote before multiplying, so that negative steps
+	// stay negative instead of wrapping through unsigned arithmetic, and
+	// add the offsets before applying them to the pointer.
+
+	const ptrdiff_t phaseOffset = (ptrdiff_t) phaseV * (ptrdiff_t) rowStep +
+								  (ptrdiff_t) phaseH * (ptrdiff_t) colStep;
+
+	const uint8 *sPtr0 = sPtr + phaseOffset;
+
+	const ptrdiff_t backStepV = ((ptrdiff_t) repeatV - 1) * (ptrdiff_t) rowStep;
+	const ptrdiff_t backStepH = ((ptrdiff_t) repeatH - 1) * (ptrdiff_t) colStep;
 	
 	for (uint32 row = 0; row < rows; row++)
 		{
@@ -1111,11 +1117,17 @@ void RefRepeatArea16 (const uint16 *sPtr,
 					  uint32 phaseH)
 	{
 	
-	const uint16 *sPtr0 = sPtr + phaseV * rowStep +
-								 phaseH * colStep;
-								 
-	int32 backStepV = (repeatV - 1) * rowStep;
-	int32 backStepH = (repeatH - 1) * colStep;
+	// CR-4208475 U-L8: Promote before multiplying, so that negative steps
+	// stay negative instead of wrapping through unsigned arithmetic, and
+	// add the offsets before applying them to the pointer.
+
+	const ptrdiff_t phaseOffset = (ptrdiff_t) phaseV * (ptrdiff_t) rowStep +
+								  (ptrdiff_t) phaseH * (ptrdiff_t) colStep;
+
+	const uint16 *sPtr0 = sPtr + phaseOffset;
+
+	const ptrdiff_t backStepV = ((ptrdiff_t) repeatV - 1) * (ptrdiff_t) rowStep;
+	const ptrdiff_t backStepH = ((ptrdiff_t) repeatH - 1) * (ptrdiff_t) colStep;
 	
 	for (uint32 row = 0; row < rows; row++)
 		{
@@ -1187,11 +1199,17 @@ void RefRepeatArea32 (const uint32 *sPtr,
 					  uint32 phaseH)
 	{
 	
-	const uint32 *sPtr0 = sPtr + phaseV * rowStep +
-								 phaseH * colStep;
-								 
-	int32 backStepV = (repeatV - 1) * rowStep;
-	int32 backStepH = (repeatH - 1) * colStep;
+	// CR-4208475 U-L8: Promote before multiplying, so that negative steps
+	// stay negative instead of wrapping through unsigned arithmetic, and
+	// add the offsets before applying them to the pointer.
+
+	const ptrdiff_t phaseOffset = (ptrdiff_t) phaseV * (ptrdiff_t) rowStep +
+								  (ptrdiff_t) phaseH * (ptrdiff_t) colStep;
+
+	const uint32 *sPtr0 = sPtr + phaseOffset;
+
+	const ptrdiff_t backStepV = ((ptrdiff_t) repeatV - 1) * (ptrdiff_t) rowStep;
+	const ptrdiff_t backStepH = ((ptrdiff_t) repeatH - 1) * (ptrdiff_t) colStep;
 	
 	for (uint32 row = 0; row < rows; row++)
 		{
@@ -1505,6 +1523,36 @@ void RefBaselineABCDtoRGB (const real32 *sPtrA,
 
 /*****************************************************************************/
 
+// CR-4208475 U-M8: Returns the lower cell index for a scaled table
+// coordinate without an undefined (out-of-range or NaN) float-to-int
+// conversion. A finite coordinate keeps its exact value, index, and
+// fraction, so interpolation, and the existing extrapolation past the table
+// edges, are unchanged; the cast operand is pinned in real64, where both
+// the coordinate and the integer bound are exact. A non-finite coordinate
+// is first replaced by a table endpoint (positive infinity by the upper
+// one; NaN and negative infinity by zero) so that its fraction stays
+// finite. The final integer pin is defense in depth for builds that assume
+// finite math; it cannot make an undefined conversion defined.
+
+static DNG_ALWAYS_INLINE int32 TableCellIndex (real32 &coord,
+											   int32 maxIndex0)
+	{
+
+	if (!std::isfinite (coord))
+		{
+		coord = (coord > 0.0f) ? (real32) maxIndex0 + 1.0f : 0.0f;
+		}
+
+	return Pin_int32 (0,
+					  (int32) Pin_real64 (0.0,
+										  (real64) coord,
+										  (real64) maxIndex0),
+					  maxIndex0);
+
+	}
+
+/*****************************************************************************/
+
 void RefBaselineHueSatMap (const real32 *sPtrR,
 						   const real32 *sPtrG,
 						   const real32 *sPtrB,
@@ -1593,10 +1641,11 @@ void RefBaselineHueSatMap (const real32 *sPtrR,
 			real32 hScaled = h * hScale;
 			real32 sScaled = s * sScale;
 			
-			int32 hIndex0 = (int32) hScaled;
-			int32 sIndex0 = (int32) sScaled;
-			
-			sIndex0 = Min_int32 (sIndex0, maxSatIndex0);
+			// CR-4208475 U-M8: Convert to indices without an undefined
+			// NaN or out-of-range float-to-int cast.
+
+			int32 hIndex0 = TableCellIndex (hScaled, maxHueIndex0);
+			int32 sIndex0 = TableCellIndex (sScaled, maxSatIndex0);
 			
 			int32 hIndex1 = hIndex0 + 1;
 			
@@ -1656,12 +1705,13 @@ void RefBaselineHueSatMap (const real32 *sPtrR,
 			real32 sScaled = s		  * sScale;
 			real32 vScaled = vEncoded * vScale;
 			
-			int32 hIndex0 = (int32) hScaled;
-			int32 sIndex0 = (int32) sScaled;
-			int32 vIndex0 = (int32) vScaled;
-			
-			sIndex0 = Min_int32 (sIndex0, maxSatIndex0);
-			vIndex0 = Min_int32 (vIndex0, maxValIndex0);
+			// CR-4208475 U-M8: Convert to indices without an undefined
+			// NaN or out-of-range float-to-int cast. Overrange values can
+			// make vScaled arbitrarily large.
+
+			int32 hIndex0 = TableCellIndex (hScaled, maxHueIndex0);
+			int32 sIndex0 = TableCellIndex (sScaled, maxSatIndex0);
+			int32 vIndex0 = TableCellIndex (vScaled, maxValIndex0);
 			
 			int32 hIndex1 = hIndex0 + 1;
 			
@@ -2389,7 +2439,12 @@ void RefVignette16 (int16 *sPtr,
 					uint32 mBits)
 	{
 	
-	const uint32 mRound = 1 << (mBits - 1);
+	// CR-4208475 R-L3: Guard mBits == 0 so the rounding term does not use a
+	// wrapped, out-of-range shift count (mBits - 1 wraps to 0xFFFFFFFF and
+	// 1 << 0xFFFFFFFF is undefined). Mirrors RefVignette32, which is safe at
+	// mBits == 0.
+
+	const uint32 mRound = (mBits == 0) ? 0 : (1u << (mBits - 1));
 
 	switch (planes)
 		{
@@ -2593,13 +2648,16 @@ void RefVignette32 (real32 *sPtr,
 		
 		blackOffset2 = ((real32) blackLevel) / 65535.0f;
 		blackScale2	 = 1.0f - blackOffset2;
-		blackScale1	 = 1.0f / blackScale2;
+		blackScale1	 = (blackScale2 != 0.0f) ? 1.0f / blackScale2 : 0.0f;
 		blackOffset1 = 1.0f - blackScale1;
  
 		for (uint32 plane = 0; plane < planes; plane++)
 			{
 
-			real32 *dPtr = basePtr + plane * sPlaneStep;
+			// CR-4208475 U-L8: Promote before multiplying, so that a negative
+			// plane step stays negative.
+
+			real32 *dPtr = basePtr + (ptrdiff_t) plane * (ptrdiff_t) sPlaneStep;
 			
 			for (uint32 row = 0; row < rows; row++)
 				{
@@ -2796,7 +2854,10 @@ void RefVignette32 (real32 *sPtr,
 		for (uint32 plane = 0; plane < planes; plane++)
 			{
 
-			real32 *dPtr = basePtr + plane * sPlaneStep;
+			// CR-4208475 U-L8: Promote before multiplying, so that a negative
+			// plane step stays negative.
+
+			real32 *dPtr = basePtr + (ptrdiff_t) plane * (ptrdiff_t) sPlaneStep;
 			
 			for (uint32 row = 0; row < rows; row++)
 				{
@@ -3009,7 +3070,7 @@ void RefBaselineMapPoly32 (real32 *dPtr,
 		
 		blackOffset2 = ((real32) blackLevel) / 65535.0f;
 		blackScale2	 = 1.0f - blackOffset2;
-		blackScale1	 = 1.0f / blackScale2;
+		blackScale1	 = (blackScale2 != 0.0f) ? 1.0f / blackScale2 : 0.0f;
 		blackOffset1 = 1.0f - blackScale1;
 		
 		}
@@ -3247,9 +3308,13 @@ void RefBaselineMapPoly32 (real32 *dPtr,
 			}
 			
 		// Advance to the next row. Note that rowStep already accounts for the
-		// row pitch.
+		// row pitch. CR-4208475 U-M10: Skip the advance after the last
+		// selected row, which could form a pointer past the buffer.
 
-		dPtr += rowStep;
+		if (rows - row > rowPitch)
+			{
+			dPtr += rowStep;
+			}
 
 		}
 
@@ -3384,9 +3449,12 @@ void RefBaselineProfileGainTableMap (const real32 *rSrcPtr,
 
 		weight = weight * exposureWeightGain;
 
-		// Clamp the weight to [0,1].
+		// Clamp the weight to [0,1]. Use std::isfinite to handle NaN: all
+		// float comparisons with NaN return false, so Pin_real32 alone does
+		// not sanitize NaN inputs.
 
-		weight = Pin_real32 (0.0f, weight, 1.0f);
+		weight = std::isfinite (weight) ? Pin_real32 (0.0f, weight, 1.0f)
+										: 0.0f;
 
 		// Apply the gamma parameter.
 
@@ -3394,11 +3462,12 @@ void RefBaselineProfileGainTableMap (const real32 *rSrcPtr,
 			weight = powf (weight, gamma);
 
 		// Scale the weight by the table size and compute the table indices
-		// and fractional weight.
+		// and fractional weight. Pin_int32 clamps correctly even if
+		// weightScaled is NaN (INT32_MIN cast result is clamped to 0).
 
 		real32 weightScaled = weight * tableSize;
 
-		int32 w0 = Min_int32 ((int32) weightScaled, tableLimit);
+		int32 w0 = Pin_int32 (0, (int32) weightScaled, tableLimit);
 		int32 w1 = Min_int32 (w0 + 1, tableLimit);
 
 		real32 wf = weightScaled - (real32) w0;
@@ -3624,9 +3693,13 @@ void RefRGBtoRGBTable3D (real32 *rPtr,
 			real32 gScaled = g * scale;
 			real32 bScaled = b * scale;
 
-			int32 rIndex = Min_int32 ((int32) rScaled, maxIndex);
-			int32 gIndex = Min_int32 ((int32) gScaled, maxIndex);
-			int32 bIndex = Min_int32 ((int32) bScaled, maxIndex);
+			// CR-4208475 U-M8: Convert to indices without an undefined
+			// NaN or out-of-range float-to-int cast; without a matrix the
+			// inputs are not pinned.
+
+			int32 rIndex = TableCellIndex (rScaled, maxIndex);
+			int32 gIndex = TableCellIndex (gScaled, maxIndex);
+			int32 bIndex = TableCellIndex (bScaled, maxIndex);
 
 			real32 rFract = rScaled - (real32) rIndex;
 			real32 gFract = gScaled - (real32) gIndex;
@@ -3750,9 +3823,9 @@ void RefRGBtoRGBTable3D (real32 *rPtr,
 			if (hasAmount)
 				{
 
-				r = Pin_real32 (r + amount * (r0 - r));
-				g = Pin_real32 (g + amount * (g0 - g));
-				b = Pin_real32 (b + amount * (b0 - b));
+				r = r + amount * (r0 - r);
+				g = g + amount * (g0 - g);
+				b = b + amount * (b0 - b);
 
 				}
 
@@ -3764,6 +3837,13 @@ void RefRGBtoRGBTable3D (real32 *rPtr,
 				b = b0;
 
 				}
+
+			// CR-4209839: Enforce the bounded LUT output contract after scalar
+			// interpolation, which can overshoot by one ULP due to roundoff.
+
+			r = Pin_real32 (r);
+			g = Pin_real32 (g);
+			b = Pin_real32 (b);
 
 			if (hasGamma)
 				{

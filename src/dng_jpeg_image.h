@@ -81,11 +81,16 @@ class dng_lossy_compressed_image : public dng_compressed_image_tiles
 						  const dng_image &image,
 						  const dng_ifd &ifd) override;
 
+		// CR-4208475 R-L6: Divide up with SafeUint32DivideUp, avoiding the
+		// signed overflow of (size + tile - 1); geometry that is not
+		// positive has no tiles.
+
 		uint32 TilesAcross () const
 			{
-			if (fTileSize.h)
+			if (fTileSize.h > 0 && fImageSize.h > 0)
 				{
-				return (fImageSize.h + fTileSize.h - 1) / fTileSize.h;
+				return SafeUint32DivideUp ((uint32) fImageSize.h,
+										   (uint32) fTileSize.h);
 				}
 			else
 				{
@@ -95,9 +100,10 @@ class dng_lossy_compressed_image : public dng_compressed_image_tiles
 		
 		uint32 TilesDown () const
 			{
-			if (fTileSize.v)
+			if (fTileSize.v > 0 && fImageSize.v > 0)
 				{
-				return (fImageSize.v + fTileSize.v - 1) / fTileSize.v;
+				return SafeUint32DivideUp ((uint32) fImageSize.v,
+										   (uint32) fTileSize.v);
 				}
 			else
 				{
@@ -107,7 +113,10 @@ class dng_lossy_compressed_image : public dng_compressed_image_tiles
 			
 		uint32 TileCount () const
 			{
-			return TilesAcross () * TilesDown ();
+			// CR-4208475 R-L6: Use checked multiplication so this count can
+			// never wrap or diverge from dng_ifd::TilesPerImage(), which sizes
+			// the fData vector that FindDigest indexes by this value.
+			return SafeUint32Mult (TilesAcross (), TilesDown ());
 			}
 		
 		dng_fingerprint FindDigest (dng_host &host) const;

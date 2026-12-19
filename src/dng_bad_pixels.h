@@ -108,6 +108,34 @@ class dng_bad_pixel_list
 		// List of bad rectangles (usually single rows or columns).
 		
 		dng_std_vector<dng_rect> fBadRects;
+
+		// CR-4208475 B2-11: Optional search index, built by BuildIndex and
+		// discarded by any change to the lists. It answers the same point
+		// and rectangle queries as the linear scans, in logarithmic time,
+		// so that a small list cannot force quadratic work per pixel.
+
+		struct rect_span
+			{
+			int32 l;
+			int32 r;
+			};
+
+		bool fIndexed = false;
+
+		bool fPointsSorted = false;
+
+		// Distinct row boundaries of the non-empty bad rectangles, and a
+		// segment tree over the row bands between them. Tree node n holds
+		// the merged column spans fRectSpans [fRectNodeStart [n] ..
+		// fRectNodeStart [n + 1]) of the rectangles assigned to it.
+
+		dng_std_vector<int32> fRectRows;
+
+		uint32 fRectLeaves = 0;
+
+		dng_std_vector<uint32> fRectNodeStart;
+
+		dng_std_vector<rect_span> fRectSpans;
 		
 	public:
 
@@ -216,6 +244,31 @@ class dng_bad_pixel_list
 		bool IsPointValid (const dng_point &pt,
 						   const dng_rect &imageBounds,
 						   uint32 index = kNoIndex) const;
+
+		/// CR-4208475 B2-11: Builds the search index used by the queries
+		/// above, which changes their speed but not their results. Any later
+		/// change to the lists discards it.
+
+		void BuildIndex ();
+
+		/// CR-4208475 B2-11: Sets [first, last) to the bad single pixel
+		/// indices whose rows lie in [top, bottom) when the index is built
+		/// and the points are sorted, or to all points otherwise.
+
+		void PointRowRange (int32 top,
+							int32 bottom,
+							uint32 &first,
+							uint32 &last) const;
+
+	private:
+
+		void ClearIndex ();
+
+		bool IndexedRectContains (const dng_point &pt) const;
+
+		bool IndexedRectOverlapsRow (int32 row,
+									 int32 left,
+									 int32 right) const;
 		
 	};
 
@@ -240,6 +293,12 @@ class dng_opcode_FixBadPixelsList: public dng_filter_opcode
 		AutoPtr<dng_bad_pixel_list> fList;
 		
 		uint32 fBayerPhase;
+
+		// CR-4208475 B2-11: Isolation of each single-row or single-column
+		// bad rectangle (the only rectangles whose isolation changes their
+		// repair), computed once by Prepare.
+
+		dng_std_vector<uint8> fRectIsolated;
 	
 	public:
 	
@@ -298,6 +357,13 @@ class dng_opcode_FixBadPixelsList: public dng_filter_opcode
 		virtual void FixClusteredRect (dng_pixel_buffer &buffer,
 									   const dng_rect &badRect,
 									   const dng_rect &imageBounds);
+
+	private:
+
+		void FixClusteredRectUnion (dng_pixel_buffer &buffer,
+									const dng_rect &dstArea,
+									const std::vector<dng_rect> &overlaps,
+									const dng_rect &imageBounds);
 
 	};
 

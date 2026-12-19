@@ -10,6 +10,7 @@
 
 #include "dng_1d_table.h"
 #include "dng_bottlenecks.h"
+#include "dng_safe_arithmetic.h"
 #include "dng_abort_sniffer.h"
 #include "dng_color_space.h"
 #include "dng_globals.h"
@@ -30,6 +31,172 @@
 #include "zlib.h"
 
 #include <unordered_map>
+
+/*****************************************************************************/
+
+dng_image_table_bytes::~dng_image_table_bytes ()
+	{
+
+	}
+
+/*****************************************************************************/
+
+dng_image_table_resident_bytes::dng_image_table_resident_bytes
+	(const std::shared_ptr<const dng_memory_block> &block)
+
+	:	fBlock (block)
+
+	{
+
+	DNG_REQUIRE (fBlock, "Missing image table bytes");
+
+	}
+
+/*****************************************************************************/
+
+uint32 dng_image_table_resident_bytes::Size () const
+	{
+
+	return fBlock->LogicalSize ();
+
+	}
+
+/*****************************************************************************/
+
+std::shared_ptr<const dng_memory_block> dng_image_table_resident_bytes::Acquire () const
+	{
+
+	return fBlock;
+
+	}
+
+/*****************************************************************************/
+
+uint64 dng_image_table_payload::DecodedBytes () const
+	{
+
+	return (uint64) fBounds.W () *
+		   (uint64) fBounds.H () *
+		   (uint64) fPlanes *
+		   (uint64) TagTypeSize (fPixelType);
+
+	}
+
+/*****************************************************************************/
+
+std::shared_ptr<const dng_image_table_bytes> dng_image_table_payload::CompressedBytes () const
+	{
+
+	dng_lock_std_mutex lock (fMutex);
+
+	return fCompressed;
+
+	}
+
+/*****************************************************************************/
+
+std::shared_ptr<const dng_image> dng_image_table_payload::PeekImage () const
+	{
+
+	dng_lock_std_mutex lock (fMutex);
+
+	if (fStrongImage)
+		return fStrongImage;
+
+	return fWeakImage.lock ();
+
+	}
+
+/*****************************************************************************/
+
+std::shared_ptr<const dng_image> dng_image_table_payload::ReleaseStrongImage ()
+	{
+
+	std::shared_ptr<const dng_image> released;
+
+	dng_lock_std_mutex lock (fMutex);
+
+	// Only release when a later decode of the compressed bytes reproduces the
+	// same image. That is not the case when the compressed bytes were added
+	// lazily (lossy) to a table that started from an uncompressed image.
+
+	if (fCompressed && fDecodedMatchesCompressed)
+		{
+
+		released.swap (fStrongImage);
+
+		}
+
+	return released;
+
+	}
+
+/*****************************************************************************/
+
+// Process-wide image table residency hook (CR-4209840). Defined before the
+// global big-table caches so that it outlives them during static
+// destruction.
+
+static dng_std_mutex gImageTableResidencyMutex;
+
+static std::shared_ptr<dng_image_table_residency> gImageTableResidency;
+
+/*****************************************************************************/
+
+dng_image_table_residency::~dng_image_table_residency ()
+	{
+
+	}
+
+/*****************************************************************************/
+
+void dng_image_table_set_residency (const std::shared_ptr<dng_image_table_residency> &residency)
+	{
+
+	std::shared_ptr<dng_image_table_residency> previous;
+
+		{
+
+		dng_lock_std_mutex lock (gImageTableResidencyMutex);
+
+		previous = gImageTableResidency;
+
+		gImageTableResidency = residency;
+
+		}
+
+	// The previous hook (if any) is released here, outside the lock.
+
+	}
+
+/*****************************************************************************/
+
+std::shared_ptr<dng_image_table_residency> dng_image_table_get_residency ()
+	{
+
+	dng_lock_std_mutex lock (gImageTableResidencyMutex);
+
+	return gImageTableResidency;
+
+	}
+
+/*****************************************************************************/
+
+static std::shared_ptr<const dng_image_table_bytes> WrapImageTableBytes
+	(const std::shared_ptr<const dng_memory_block> &block)
+	{
+
+	if (auto residency = dng_image_table_get_residency ())
+		{
+
+		if (auto bytes = residency->WrapBytes (block))
+			return bytes;
+
+		}
+
+	return std::make_shared<dng_image_table_resident_bytes> (block);
+
+	}
 
 /*****************************************************************************/
 
@@ -64,6 +231,11 @@ class dng_big_table_cache
 
 		dng_big_table_cache ();
 
+		dng_std_mutex & CacheMutex ()
+			{
+			return fMutex;
+			}
+
 		void UseTable (dng_lock_std_mutex &lock,
 					   const dng_fingerprint &fingerprint);
 
@@ -90,7 +262,21 @@ class dng_big_table_cache
 									   const dng_fingerprint &fingerprint,
 									   dng_big_table &table) = 0;
 
-		virtual void Clear ()
+		// Unlike every other path in this class (CacheIncrement ()/
+		// CacheDecrement ()/CacheAdd ()/CacheExtract (), all of which only
+		// ever remove an entry once its reference count reaches zero),
+		// this unconditionally wipes fRefCounts regardless of any
+		// outstanding live references. That is only safe to call when no
+		// dng_big_table with fCache set to this cache is still alive --
+		// in practice this means it is only intended to be called from
+		// test code (e.g. via dng_big_table_cache_clear ()) to force a
+		// subsequent read to bypass the cache, not from production code
+		// paths that may still have live tables referencing this cache.
+		// A still-live table's later CacheIncrement ()/CacheDecrement ()
+		// call will report "fingerprint not in cache" as a harmless
+		// consequence -- see those functions' comments.
+
+		virtual void CacheClear (dng_lock_std_mutex & /* lock */)
 			{
 
 			fRefCounts.clear ();
@@ -102,6 +288,8 @@ class dng_big_table_cache
 	public:
 
 		virtual ~dng_big_table_cache ();
+
+		void Clear ();
 
 		void FlushRecentlyUsed ();
 
@@ -139,6 +327,20 @@ dng_big_table_cache::dng_big_table_cache ()
 
 dng_big_table_cache::~dng_big_table_cache ()
 	{
+
+	}
+
+/*****************************************************************************/
+
+void dng_big_table_cache::Clear ()
+	{
+
+	// CR-4208475 Q-L7: Serialize both base and derived cache clearing with
+	// normal cache access. The lock remains held across virtual dispatch.
+
+	dng_lock_std_mutex lock (fMutex);
+
+	CacheClear (lock);
 
 	}
 
@@ -228,6 +430,17 @@ void dng_big_table_cache::CacheIncrement (dng_lock_std_mutex &lock,
 		if (it == fRefCounts.end ())
 			{
 
+			// This is expected (and harmless) if Clear () was called while
+			// this fingerprint still had a live registered reference --
+			// e.g. test code forcing a cache reset via
+			// dng_big_table_cache_clear (). Clear () deliberately does not
+			// respect outstanding reference counts when it wipes
+			// fRefCounts, unlike every other path in this class, so a
+			// still-live table's later CacheIncrement () call (e.g. from a
+			// copy constructor) has nothing left to find here. This does
+			// not indicate any actual fRefCounts/derived-cache-data
+			// inconsistency.
+
 			DNG_REPORT ("dng_big_table_cache::CacheIncrement"
 						"fingerprint not in cache");
 
@@ -259,6 +472,16 @@ void dng_big_table_cache::CacheDecrement (dng_lock_std_mutex &lock,
 
 		if (it == fRefCounts.end ())
 			{
+
+			// This is expected (and harmless) if Clear () was called while
+			// this fingerprint still had a live registered reference --
+			// e.g. test code forcing a cache reset via
+			// dng_big_table_cache_clear (). Clear () deliberately does not
+			// respect outstanding reference counts when it wipes
+			// fRefCounts, unlike every other path in this class, so a
+			// still-live table's later CacheDecrement () call has nothing
+			// left to find here. This does not indicate any actual
+			// fRefCounts/derived-cache-data inconsistency.
 
 			DNG_REPORT ("dng_big_table_cache::CacheDecrement"
 						"fingerprint not in cache");
@@ -438,10 +661,10 @@ class dng_look_table_cache : public dng_big_table_cache
 			{
 			}
 
-		virtual void Clear ()
+		virtual void CacheClear (dng_lock_std_mutex &lock)
 			{
 
-			dng_big_table_cache::Clear ();
+			dng_big_table_cache::CacheClear (lock);
 
 			fTableData.clear ();
 
@@ -540,10 +763,10 @@ class dng_rgb_table_cache : public dng_big_table_cache
 			{
 			}
 
-		virtual void Clear ()
+		virtual void CacheClear (dng_lock_std_mutex &lock)
 			{
 
-			dng_big_table_cache::Clear ();
+			dng_big_table_cache::CacheClear (lock);
 
 			fTableData.clear ();
 
@@ -630,10 +853,10 @@ class dng_image_table_cache : public dng_big_table_cache
 
 	public:
 
-		void Clear () override
+		void CacheClear (dng_lock_std_mutex &lock) override
 			{
 
-			dng_big_table_cache::Clear ();
+			dng_big_table_cache::CacheClear (lock);
 
 			fTableData.clear ();
 
@@ -654,6 +877,22 @@ class dng_image_table_cache : public dng_big_table_cache
 			fTableData.insert (std::make_pair (imageTable->Fingerprint (),
 											   data));
 
+			// This is the single place where a payload becomes visible
+			// under its fingerprint (CR-4209840).
+
+			if (data.fPayload)
+				{
+
+				if (auto residency = dng_image_table_get_residency ())
+					{
+
+					residency->Register (imageTable->Fingerprint (),
+										 data.fPayload);
+
+					}
+
+				}
+
 			}
 
 		void EraseTableData (dng_lock_std_mutex & /* lock */,
@@ -665,7 +904,21 @@ class dng_image_table_cache : public dng_big_table_cache
 			if (it != fTableData.end ())
 				{
 
+				const bool hadPayload = (it->second.fPayload != nullptr);
+
 				fTableData.erase (it);
+
+				if (hadPayload)
+					{
+
+					if (auto residency = dng_image_table_get_residency ())
+						{
+
+						residency->Unregister (fingerprint);
+
+						}
+
+					}
 
 				}
 
@@ -725,7 +978,7 @@ class dng_packed_image_table_cache : public dng_big_table_cache
 
 				dng_image_table_data fImageData;
 
-				std::shared_ptr<const dng_memory_block> fBlock;
+				std::shared_ptr<const dng_image_table_bytes> fBlock;
 
 				// Image properties.
 
@@ -743,10 +996,20 @@ class dng_packed_image_table_cache : public dng_big_table_cache
 
 	public:
 
-		void Clear () override
+		// Records packed bytes created after the table entered the cache
+		// (for example by dng_packed_image_table::Pack), so that the residency
+		// hook manages them (CR-4209840). Returns the canonical holder for the
+		// fingerprint: the cached holder if there already is one (the bytes
+		// are identical for equal fingerprints), otherwise block.
+
+		std::shared_ptr<const dng_image_table_bytes>
+			AdoptBlock (const dng_fingerprint &fingerprint,
+						const std::shared_ptr<const dng_image_table_bytes> &block);
+
+		void CacheClear (dng_lock_std_mutex &lock) override
 			{
 
-			dng_big_table_cache::Clear ();
+			dng_big_table_cache::CacheClear (lock);
 
 			fEntries.clear ();
 
@@ -762,15 +1025,38 @@ class dng_packed_image_table_cache : public dng_big_table_cache
 
 			entry_t entry;
 
-			entry.fBlock	 = src.ShareBlock ();
+			// Keep the byte holder, not the bytes, so that the cache does not
+			// force spilled bytes back into memory (CR-4209840).
+
+			entry.fBlock	 = src.ShareBytes ();
 			entry.fSize		 = src.fSize;
 			entry.fPlanes	 = src.fPlanes;
 			entry.fPixelType = src.fPixelType;
 
-			if (src.IsValidUnpacked ())
+			// CR-4208475 U-L17: ExtractTableData gives later tables this
+			// image data under this fingerprint, so keep it only if it is
+			// the table with that fingerprint.
+
+			if (src.IsValidUnpacked () &&
+				src.Table ().Fingerprint () == src.Fingerprint ())
+				{
 				src.Table ().GetData (entry.fImageData);
+				}
 
 			fEntries.insert (std::make_pair (src.Fingerprint (), entry));
+
+			if (entry.fBlock)
+				{
+
+				if (auto residency = dng_image_table_get_residency ())
+					{
+
+					residency->RegisterPacked (src.Fingerprint (),
+											   entry.fBlock);
+
+					}
+
+				}
 
 			}
 
@@ -785,7 +1071,21 @@ class dng_packed_image_table_cache : public dng_big_table_cache
 			if (iter != fEntries.end ())
 				{
 
+				const bool hadBlock = (iter->second.fBlock != nullptr);
+
 				fEntries.erase (iter);
+
+				if (hadBlock)
+					{
+
+					if (auto residency = dng_image_table_get_residency ())
+						{
+
+						residency->UnregisterPacked (fingerprint);
+
+						}
+
+					}
 
 				}
 
@@ -823,6 +1123,13 @@ class dng_packed_image_table_cache : public dng_big_table_cache
 				AutoPtr<dng_image_table> temp (dst.MakeTable ());
 
 				temp->SetData (iter->second.fImageData);
+
+				// Give the inner table its identity in the image table cache,
+				// so that it keeps the payload registered with the residency
+				// hook and reports decodes under the right fingerprint
+				// (CR-4209840).
+
+				temp->AdoptFingerprint (fingerprint);
 				
 				dst.fTable.reset (temp.Release ());
 
@@ -841,6 +1148,42 @@ class dng_packed_image_table_cache : public dng_big_table_cache
 	};
 
 static dng_packed_image_table_cache gPackedImageTableCache;
+
+/*****************************************************************************/
+
+std::shared_ptr<const dng_image_table_bytes> dng_packed_image_table_cache::AdoptBlock
+	(const dng_fingerprint &fingerprint,
+	 const std::shared_ptr<const dng_image_table_bytes> &block)
+	{
+
+	if (!fingerprint.IsValid () || !block)
+		return block;
+
+	dng_lock_std_mutex lock (CacheMutex ());
+
+	auto iter = fEntries.find (fingerprint);
+
+	if (iter == fEntries.end ())
+		return block;
+
+	// Share an existing holder, so that repacking or packing another copy of
+	// the same table does not create unmanaged duplicate bytes.
+
+	if (iter->second.fBlock)
+		return iter->second.fBlock;
+
+	iter->second.fBlock = block;
+
+	if (auto residency = dng_image_table_get_residency ())
+		{
+
+		residency->RegisterPacked (fingerprint, block);
+
+		}
+
+	return block;
+
+	}
 
 /*****************************************************************************/
 
@@ -940,12 +1283,25 @@ const dng_fingerprint & dng_big_table::Fingerprint () const
 
 /*****************************************************************************/
 
+uint32 dng_big_table::MaxCompressedDecodedStreamSize () const
+	{
+
+	static const uint32 kMaxCompressedBigTableDecodedSize = 128u * 1024u * 1024u;
+
+	// Image table classes bypass the outer zlib big-table wrapper and enforce
+	// their own image-specific limits. This cap applies only to the generic
+	// compressed metadata-table stream.
+
+	return kMaxCompressedBigTableDecodedSize;
+
+	}
+
+/*****************************************************************************/
+
 dng_fingerprint dng_big_table::ComputeFingerprint () const
 	{
 	
-	dng_md5_printer_stream stream;
-
-	stream.SetLittleEndian ();
+	dng_md5_printer_le_stream stream;
 
 	PutStream (stream, true);
 
@@ -1003,6 +1359,8 @@ bool dng_big_table::DecodeFromBinary (dng_host &host,
 
 		uint8 *uncompressedData;
 		uint32 uncompressedSize;
+
+		const uint32 maxUncompressedSize = MaxCompressedDecodedStreamSize ();
 		
 		AutoPtr<dng_memory_block> uncompressedBlock;
 		
@@ -1010,6 +1368,12 @@ bool dng_big_table::DecodeFromBinary (dng_host &host,
 			{
 			uncompressedData = uncompressedCache->Get ()->Buffer_uint8 ();
 			uncompressedSize = uncompressedCache->Get ()->LogicalSize  ();
+
+			if (uncompressedSize > maxUncompressedSize)
+				{
+				return false;
+				}
+
 			}
 			
 		else
@@ -1023,6 +1387,11 @@ bool dng_big_table::DecodeFromBinary (dng_host &host,
 							   (((uint32) compressedData [2]) << 16) +
 							   (((uint32) compressedData [3]) << 24);
 
+			if (uncompressedSize > maxUncompressedSize)
+				{
+				return false;
+				}
+
 			uncompressedBlock.Reset (host.Allocate (uncompressedSize));
 			
 			uncompressedData = uncompressedBlock->Buffer_uint8 ();
@@ -1035,6 +1404,11 @@ bool dng_big_table::DecodeFromBinary (dng_host &host,
 										compressedSize - 4);
 
 			if (zResult != Z_OK)
+				{
+				return false;
+				}
+
+			if (destLen != (uLongf) uncompressedSize)
 				{
 				return false;
 				}
@@ -1139,80 +1513,50 @@ bool dng_big_table::DecodeFromBinary (dng_host &host,
 
 /*****************************************************************************/
 
+static uint32 DecodeBigTableASCIICharacter (uint8 ch)
+	{
+
+	// This binary to text encoding is very similar to the Z85 encoding, but
+	// the exact character set has been adjusted to encode more cleanly in XMP.
+
+	static const uint8 kDecodeTable [96] =
+		{
+
+		0xFF, 0x44, 0xFF, 0x54, 0x53, 0x52, 0xFF, 0x49,
+		0x4B, 0x4C, 0x46, 0x41, 0xFF, 0x3F, 0x3E, 0x45,
+		0x00, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07,
+		0x08, 0x09, 0x40, 0xFF, 0xFF, 0x42, 0xFF, 0x47,
+		0x51, 0x24, 0x25, 0x26, 0x27, 0x28, 0x29, 0x2A,
+		0x2B, 0x2C, 0x2D, 0x2E, 0x2F, 0x30, 0x31, 0x32,
+		0x33, 0x34, 0x35, 0x36, 0x37, 0x38, 0x39, 0x3A,
+		0x3B, 0x3C, 0x3D, 0x4D, 0xFF, 0x4E, 0x43, 0xFF,
+		0x48, 0x0A, 0x0B, 0x0C, 0x0D, 0x0E, 0x0F, 0x10,
+		0x11, 0x12, 0x13, 0x14, 0x15, 0x16, 0x17, 0x18,
+		0x19, 0x1A, 0x1B, 0x1C, 0x1D, 0x1E, 0x1F, 0x20,
+		0x21, 0x22, 0x23, 0x4F, 0x4A, 0x50, 0xFF, 0xFF
+
+		};
+
+	if (ch < 32 || ch > 127)
+		return 0xFF;
+
+	return kDecodeTable [ch - 32];
+
+	}
+
+/*****************************************************************************/
+
 void dng_big_table::ASCIItoBinary (dng_memory_allocator &allocator,
 								   const char *sPtr,
 								   uint32 sCount,
 								   AutoPtr<dng_memory_block> &dBlock,
 								   uint32 &dCount)
 	{
-	
-	// This binary to text encoding is very similar to the Z85
-	// encoding, but the exact character set has been adjusted to
-	// encode more cleanly into XMP.
-
-	static uint8 kDecodeTable [96] =
-		{
-
-		0xFF,	// space
-		0x44,	// !
-		0xFF,	// "
-		0x54,	// #
-		0x53,	// $
-		0x52,	// %
-		0xFF,	// &
-		0x49,	// '
-		0x4B,	// (
-		0x4C,	// )
-		0x46,	// *
-		0x41,	// +
-		0xFF,	// ,
-		0x3F,	// -
-		0x3E,	// .
-		0x45,	// /
-
-		0x00, 0x01, 0x02, 0x03, 0x04,	// 01234
-		0x05, 0x06, 0x07, 0x08, 0x09,	// 56789
-
-		0x40,	// :
-		0xFF,	// ;
-		0xFF,	// <
-		0x42,	// =
-		0xFF,	// >
-		0x47,	// ?
-		0x51,	// @
-
-		0x24, 0x25, 0x26, 0x27, 0x28,	// ABCDE
-		0x29, 0x2A, 0x2B, 0x2C, 0x2D,	// FGHIJ
-		0x2E, 0x2F, 0x30, 0x31, 0x32,	// KLMNO
-		0x33, 0x34, 0x35, 0x36, 0x37,	// PQRST
-		0x38, 0x39, 0x3A, 0x3B, 0x3C,	// UVWXY
-		0x3D,							// Z
-
-		0x4D,	// [
-		0xFF,	// backslash
-		0x4E,	// ]
-		0x43,	// ^
-		0xFF,	// _
-		0x48,	// `
-
-		0x0A, 0x0B, 0x0C, 0x0D, 0x0E,	// abcde
-		0x0F, 0x10, 0x11, 0x12, 0x13,	// fghij
-		0x14, 0x15, 0x16, 0x17, 0x18,	// klmno
-		0x19, 0x1A, 0x1B, 0x1C, 0x1D,	// pqrst
-		0x1E, 0x1F, 0x20, 0x21, 0x22,	// uvwxy
-		0x23,							// z
-
-		0x4F,	// {
-		0x4A,	// |
-		0x50,	// }
-		0xFF,	// ~
-		0xFF	// del
-
-		};
 		
 	dCount = 0;
 	
-	uint32 maxDecodedSize = (sCount + 4) / 5 * 4;
+	uint32 maxDecodedSize = SafeUint32Mult (SafeUint32Add (sCount, 4) / 5,
+											4);
 
 	dBlock.Reset (allocator.Allocate (maxDecodedSize));
 
@@ -1224,14 +1568,7 @@ void dng_big_table::ASCIItoBinary (dng_memory_allocator &allocator,
 	for (uint32 j = 0; j < sCount; j++)
 		{
 
-		uint8 e = (uint8) sPtr [j];
-
-		if (e < 32 || e > 127)
-			{
-			continue;
-			}
-
-		uint32 d = kDecodeTable [e - 32];
+		uint32 d = DecodeBigTableASCIICharacter ((uint8) sPtr [j]);
 
 		if (d > 85)
 			{
@@ -1307,6 +1644,169 @@ void dng_big_table::ASCIItoBinary (dng_memory_allocator &allocator,
 
 		}
 
+		}
+
+/*****************************************************************************/
+
+void dng_big_table::ASCIItoBinary (dng_stream &stream,
+								   uint64 offset,
+								   uint32 count,
+								   uint32 maxDecodedSize,
+								   dng_ref_counted_block &block)
+	{
+
+	const uint32 kBufferSize = 64u * 1024u;
+
+	dng_memory_data buffer (kBufferSize);
+
+	uint32 validCount = 0;
+	uint32 remaining = count;
+	uint64 position = offset;
+
+	// Count meaningful characters first so the retained dictionary block is
+	// exact-sized rather than based on the larger encoded XMP representation.
+
+	while (remaining)
+		{
+
+		dng_abort_sniffer::SniffForAbort (stream.Sniffer ());
+
+		const uint32 readCount = Min_uint32 (remaining, kBufferSize);
+
+		stream.SetReadPosition (position);
+		stream.Get (buffer.Buffer (), readCount);
+
+		const uint8 *src = buffer.Buffer_uint8 ();
+
+		for (uint32 j = 0; j < readCount; j++)
+			{
+
+			if (DecodeBigTableASCIICharacter (src [j]) <= 85)
+				validCount = SafeUint32Add (validCount, 1u);
+
+			}
+
+		position += readCount;
+		remaining -= readCount;
+
+		}
+
+	const uint32 tailCount = validCount % 5;
+
+	uint32 decodedSize = SafeUint32Mult (validCount / 5, 4u);
+
+	if (tailCount > 1)
+		decodedSize = SafeUint32Add (decodedSize, tailCount - 1);
+
+	if (decodedSize > maxDecodedSize)
+		ThrowBadFormat ("Embedded XMP big tables too large");
+
+	block.Allocate (decodedSize);
+
+	if (!decodedSize)
+		return;
+
+	uint8 *dst = block.Buffer_uint8 ();
+	uint32 phase = 0;
+	uint32 value = 0;
+	remaining = count;
+	position = offset;
+
+	// CR-4208475 U-L16: The block was sized from the first pass, but this
+	// pass reads the stream again, and its contents can change in between
+	// (file streams are not snapshots). Check the room left before every
+	// write, and report a mismatch as bad input.
+
+	uint32 room = decodedSize;
+
+	const char *const kChanged = "Embedded XMP big table changed while decoding";
+
+	// Decode directly into the final reference-counted dictionary block. This
+	// avoids retaining a file-sized XMP string and a second decoded copy.
+
+	while (remaining)
+		{
+
+		dng_abort_sniffer::SniffForAbort (stream.Sniffer ());
+
+		const uint32 readCount = Min_uint32 (remaining, kBufferSize);
+
+		stream.SetReadPosition (position);
+		stream.Get (buffer.Buffer (), readCount);
+
+		const uint8 *src = buffer.Buffer_uint8 ();
+
+		for (uint32 j = 0; j < readCount; j++)
+			{
+
+			const uint32 d = DecodeBigTableASCIICharacter (src [j]);
+
+			if (d > 85)
+				continue;
+
+			phase++;
+
+			if (phase == 1)
+				value = d;
+
+			else if (phase == 2)
+				value += d * 85;
+
+			else if (phase == 3)
+				value += d * (85 * 85);
+
+			else if (phase == 4)
+				value += d * (85 * 85 * 85);
+
+			else
+				{
+
+				value += d * (85 * 85 * 85 * 85);
+
+				if (room < 4)
+					ThrowBadFormat (kChanged);
+
+				room -= 4;
+
+				*dst++ = (uint8) (value      );
+				*dst++ = (uint8) (value >>  8);
+				*dst++ = (uint8) (value >> 16);
+				*dst++ = (uint8) (value >> 24);
+
+				phase = 0;
+
+				}
+
+			}
+
+		position += readCount;
+		remaining -= readCount;
+
+		}
+
+	if (phase > 1)
+		{
+
+		if (room < phase - 1)
+			ThrowBadFormat (kChanged);
+
+		room -= phase - 1;
+
+		*dst++ = (uint8) value;
+
+		if (phase > 2)
+			*dst++ = (uint8) (value >> 8);
+
+		if (phase > 3)
+			*dst++ = (uint8) (value >> 16);
+
+		}
+
+	// Fewer meaningful characters than the first pass counted.
+
+	if (room != 0)
+		ThrowBadFormat (kChanged);
+
 	}
 
 /*****************************************************************************/
@@ -1376,9 +1876,17 @@ dng_memory_block* dng_big_table::EncodeAsBinary (dng_memory_allocator &allocator
 
 		uint32 uncompressedSize = block1->LogicalSize ();
 
-		uint32 safeCompressedSize = uncompressedSize + (uncompressedSize >> 8) + 64;
+		// CR-4208475 N-L13: route the zlib destination sizing through
+		// SafeUint32Add so pathological in-memory big-table sizes cannot
+		// wrap and under-allocate the compress2 destination buffer.
 
-		block2.Reset (allocator.Allocate (safeCompressedSize + 4));
+		uint32 safeCompressedSize =
+			SafeUint32Add (SafeUint32Add (uncompressedSize,
+										  uncompressedSize >> 8),
+						   64u);
+
+		block2.Reset (allocator.Allocate (SafeUint32Add (safeCompressedSize,
+														 4u)));
 
 		// Store uncompressed size in first four bytes of compressed block.
 
@@ -1402,7 +1910,16 @@ dng_memory_block* dng_big_table::EncodeAsBinary (dng_memory_allocator &allocator
 			ThrowMemoryFull ();
 			}
 
-		compressedSize = (uint32) dCount + 4;
+		// CR-4208475 N-L13: dCount is uLongf (>= 32 bits). Require it fits
+		// in uint32 before narrowing, and route the + 4 through
+		// SafeUint32Add so the header-byte addition cannot wrap.
+
+		if (dCount > 0xFFFFFFFFu)
+			{
+			ThrowProgramError ("compress2 output too large for uint32");
+			}
+
+		compressedSize = SafeUint32Add (static_cast<uint32> (dCount), 4u);
 
 		block1.Reset ();
 
@@ -1444,30 +1961,57 @@ dng_memory_block* dng_big_table::EncodeAsString (dng_memory_allocator &allocator
 			"*?`'|()[]{"
 			"}@%$#";
 
-		uint32 safeEncodedSize = compressedSize +
-								 (compressedSize >> 2) +
-								 (compressedSize >> 6) +
-								 16;
+		// CR-4208475 N-L12: writer-side counterpart to the G-L1 ASCIItoBinary
+		// fix. Route the encoded-size accumulation through SafeUint32Add so
+		// a pathological compressedSize cannot wrap and under-allocate the
+		// destination buffer before the encode loop writes into it.
+
+		uint32 safeEncodedSize =
+			SafeUint32Add (SafeUint32Add (compressedSize,
+										  compressedSize >> 2),
+						   SafeUint32Add (compressedSize >> 6,
+										  16u));
 
 		block3.Reset (allocator.Allocate (safeEncodedSize));
 
 		uint8 *sPtr = block2->Buffer_uint8 ();
 
-		sPtr [compressedSize	] = 0;
-		sPtr [compressedSize + 1] = 0;
-		sPtr [compressedSize + 2] = 0;
+		// CR-4209661 T-M9: Do not write or read past the logical end of the
+		// source block (for non-compressing table types, compressedSize is
+		// the block's LogicalSize). The final partial 4-byte group is
+		// assembled from only the remaining bytes, with implicit zero
+		// padding, which produces the same encoding as before.
 
 		uint8 *dPtr = block3->Buffer_uint8 ();
 
 		while (compressedSize)
 			{
 
-			uint32 x0 = (((uint32) sPtr [0])	  ) +
-						(((uint32) sPtr [1]) <<	 8) +
-						(((uint32) sPtr [2]) << 16) +
-						(((uint32) sPtr [3]) << 24);
+			uint32 x0 = 0;
 
-			sPtr += 4;
+			if (compressedSize >= 4)
+				{
+
+				x0 = (((uint32) sPtr [0])	  ) +
+					 (((uint32) sPtr [1]) <<  8) +
+					 (((uint32) sPtr [2]) << 16) +
+					 (((uint32) sPtr [3]) << 24);
+
+				sPtr += 4;
+
+				}
+
+			else
+				{
+
+				// The loop always ends within this final partial group.
+
+				for (uint32 k = 0; k < compressedSize; k++)
+					{
+					x0 += ((uint32) sPtr [k]) << (8 * k);
+					}
+
+				}
 
 			uint32 x1 = x0 / 85;
 
@@ -2113,7 +2657,9 @@ bool dng_look_table::GetStream (dng_stream &stream)
 		data.fMinAmount = stream.Get_real64 ();
 		data.fMaxAmount = stream.Get_real64 ();
 
-		if (data.fMinAmount < 0.0 || data.fMinAmount > 1.0 || data.fMaxAmount < 1.0)
+		if (!std::isfinite (data.fMinAmount) ||
+			!std::isfinite (data.fMaxAmount) ||
+			data.fMinAmount < 0.0 || data.fMinAmount > 1.0 || data.fMaxAmount < 1.0)
 			{
 			ThrowBadFormat ("Invalid min/max amount for look table");
 			}
@@ -2313,7 +2859,9 @@ void dng_rgb_table::Set (uint32 dimensions,
 
 			}
 
-		if (samples.LogicalSize () != divisions * 4 * sizeof (uint16))
+		if (samples.LogicalSize () !=
+			SafeUint32Mult (divisions, 4,
+							(uint32) sizeof (uint16)))
 			{
 
 			ThrowProgramError ("Bad 1D sample count");
@@ -2333,9 +2881,9 @@ void dng_rgb_table::Set (uint32 dimensions,
 
 			}
 
-		if (samples.LogicalSize () != divisions *
-									  divisions *
-									  divisions * 4 * sizeof (uint16))
+		if (samples.LogicalSize () !=
+			SafeUint32Mult (divisions, divisions, divisions,
+							4 * (uint32) sizeof (uint16)))
 			{
 
 			ThrowProgramError ("Bad 3D sample count");
@@ -2398,8 +2946,18 @@ bool dng_rgb_table::GetStream (dng_stream &stream)
 	else if (data.fDimensions == 3)
 		{
 
+		// Bound 3D divisions on read by kMaxDivisions3D_InMemory, the same
+		// ceiling Set () (create), PutStream () (write), and .cube import
+		// enforce, so any 3D table the SDK can produce round-trips. This read
+		// guard historically used the smaller kMaxDivisions3D (32), stricter
+		// than the write path: a table with more than 32 divisions (for example
+		// a 64-cube .cube LUT) serialized fine but threw here on reload,
+		// silently dropping the LUT. The decode below sizes fSamples from
+		// fDivisions and indexes nopValue (sized to kMaxDivisions1D) safely
+		// across this range.
+
 		if (data.fDivisions < kMinDivisions3D ||
-			data.fDivisions > kMaxDivisions3D)
+			data.fDivisions > kMaxDivisions3D_InMemory)
 			{
 			ThrowBadFormat ("Invalid 3D divisions");
 			}
@@ -2447,9 +3005,10 @@ bool dng_rgb_table::GetStream (dng_stream &stream)
 	else
 		{
 
-		data.fSamples.Allocate (data.fDivisions *
-								data.fDivisions *
-								data.fDivisions * 4 * sizeof (uint16));
+		data.fSamples.Allocate (SafeUint32Mult (data.fDivisions,
+												data.fDivisions,
+												data.fDivisions,
+												4 * (uint32) sizeof (uint16)));
 
 		uint16 *samples = data.fSamples.Buffer_uint16 ();
 
@@ -2507,7 +3066,9 @@ bool dng_rgb_table::GetStream (dng_stream &stream)
 	data.fMinAmount = stream.Get_real64 ();
 	data.fMaxAmount = stream.Get_real64 ();
 
-	if (data.fMinAmount < 0.0 || data.fMinAmount > 1.0 || data.fMaxAmount < 1.0)
+	if (!std::isfinite (data.fMinAmount) ||
+		!std::isfinite (data.fMaxAmount) ||
+		data.fMinAmount < 0.0 || data.fMinAmount > 1.0 || data.fMaxAmount < 1.0)
 		{
 		ThrowBadFormat ("Invalid min/max amount for RGB table");
 		}
@@ -2532,6 +3093,40 @@ void dng_rgb_table::PutStream (dng_stream &stream,
 	{
 
 	DNG_REQUIRE (IsValid (), "Invalid RGB Table");
+
+	// Enforce the same division limits on write that Set () (create) and
+	// GetStream () (read) enforce, so we never serialize a table that cannot
+	// be read back. kMaxDivisions3D_InMemory bounds both the in-memory and the
+	// serialized 3D form (see dng_big_table.h). A violation means an oversized
+	// table was constructed through some path that bypassed Set (), so this is
+	// a program error rather than a bad-format condition.
+
+	if (fData.fDimensions == 1)
+		{
+
+		if (fData.fDivisions < kMinDivisions1D ||
+			fData.fDivisions > kMaxDivisions1D)
+			{
+			ThrowProgramError ("Bad 1D divisions");
+			}
+
+		}
+
+	else if (fData.fDimensions == 3)
+		{
+
+		if (fData.fDivisions < kMinDivisions3D ||
+			fData.fDivisions > kMaxDivisions3D_InMemory)
+			{
+			ThrowProgramError ("Bad 3D divisions");
+			}
+
+		}
+
+	else
+		{
+		ThrowProgramError ("Bad dimensions");
+		}
 
 	stream.Put_uint32 (btt_RGBTable);
 
@@ -2695,6 +3290,7 @@ void dng_image_table_jxl_compression_info::Compress (dng_host &host,
 								 false,		 // has transparency
 								 true,		 // allow big tiff
 								 nullptr,	 // gain map,
+								 nullptr,	 // gain map metadata block
 								 fPreferHalfFloat);
 	
 	#else
@@ -2735,13 +3331,12 @@ dng_image_table::dng_image_table (const dng_image_table &table)
 
 	:	dng_big_table (table)
 
-	,	fImage (table.fImage)
-
-	,	fCompressedData (table.fCompressedData)
-
-	,	fCompressionType (table.fCompressionType)
+	,	fPayload (table.fPayload)
 
 	{
+
+	// fPinnedImage is intentionally not copied: each table object pins only
+	// the images returned by its own Image () calls.
 
 	}
 
@@ -2750,13 +3345,16 @@ dng_image_table::dng_image_table (const dng_image_table &table)
 dng_image_table & dng_image_table::operator= (const dng_image_table &table)
 	{
 
-	dng_big_table::operator= (table);
+	if (this != &table)
+		{
 
-	fImage = table.fImage;
+		dng_big_table::operator= (table);
 
-	fCompressedData = table.fCompressedData;
+		fPayload = table.fPayload;
 
-	fCompressionType = table.fCompressionType;
+		fPinnedImage.reset ();
+
+		}
 	
 	return *this;
 
@@ -2779,12 +3377,10 @@ bool dng_image_table::IsValid () const
 		return false;
 		}
 
-	if (!fImage.get ())
-		{
-		return false;
-		}
+	// A payload always has either a decoded image or compressed bytes from
+	// which the image can be decoded.
 
-	return true;
+	return fPayload != nullptr;
 
 	}
 
@@ -2801,14 +3397,41 @@ void dng_image_table::SetInvalid ()
 
 /*****************************************************************************/
 
+void dng_image_table::SetPayloadImage (const std::shared_ptr<const dng_image> &image)
+	{
+
+	fPinnedImage.reset ();
+
+	if (!image)
+		{
+
+		fPayload.reset ();
+
+		return;
+
+		}
+
+	std::shared_ptr<dng_image_table_payload> payload (new dng_image_table_payload);
+
+	payload->fBounds	= image->Bounds	   ();
+	payload->fPlanes	= image->Planes	   ();
+	payload->fPixelType = image->PixelType ();
+
+	payload->fStrongImage = image;
+	payload->fWeakImage	  = image;
+
+	fPayload = payload;
+
+	}
+
+/*****************************************************************************/
+
 void dng_image_table::SetImage (const dng_image *image,
 								const dng_image_table_compression_info *compressionInfo,
 								dng_abort_sniffer *sniffer)
 	{
 	
-	fImage = std::shared_ptr<const dng_image> (image);
-
-	fCompressedData.reset ();
+	SetPayloadImage (std::shared_ptr<const dng_image> (image));
 
 	if (compressionInfo && (compressionInfo->Type () > 0))
 		CompressImage (*compressionInfo,
@@ -2825,12 +3448,16 @@ void dng_image_table::SetImage (const std::shared_ptr<const dng_image> &image,
 								dng_abort_sniffer *sniffer)
 	{
 
-	if (fImage != image)
+	const std::shared_ptr<const dng_image> current =
+		fPayload ? fPayload->PeekImage () : std::shared_ptr<const dng_image> ();
+
+	const bool unchanged = image ? (current == image)
+								 : (fPayload == nullptr);
+
+	if (!unchanged)
 		{
 
-		fImage = image;
-
-		fCompressedData.reset ();
+		SetPayloadImage (image);
 	
 		if (compressionInfo && (compressionInfo->Type () > 0))
 			CompressImage (*compressionInfo,
@@ -2839,6 +3466,105 @@ void dng_image_table::SetImage (const std::shared_ptr<const dng_image> &image,
 		RecomputeFingerprint ();
 
 		}
+
+	}
+
+/*****************************************************************************/
+
+const dng_image & dng_image_table::Image () const
+	{
+
+	const std::shared_ptr<dng_image_table_payload> payload = fPayload;
+
+	DNG_REQUIRE (payload, "Invalid image table");
+
+		{
+
+		dng_lock_std_mutex lock (payload->fMutex);
+
+		if (fPinnedImage)
+			return *fPinnedImage;
+
+		}
+
+	const std::shared_ptr<const dng_image> image = ShareImage ();
+
+	DNG_REQUIRE (image, "Missing image table image");
+
+	dng_lock_std_mutex lock (payload->fMutex);
+
+	// Keep an existing pin: an earlier caller may still hold a reference to
+	// it.
+
+	if (!fPinnedImage)
+		fPinnedImage = image;
+
+	return *fPinnedImage;
+
+	}
+
+/*****************************************************************************/
+
+std::shared_ptr<const dng_image> dng_image_table::ShareImage () const
+	{
+
+	const std::shared_ptr<dng_image_table_payload> payload = fPayload;
+
+	if (!payload)
+		return std::shared_ptr<const dng_image> ();
+
+	std::shared_ptr<const dng_image> image;
+
+		{
+
+		dng_lock_std_mutex lock (payload->fMutex);
+
+		if (payload->fStrongImage)
+			return payload->fStrongImage;
+
+		image = payload->fWeakImage.lock ();
+
+		if (image || !payload->fCompressed)
+			return image;
+
+		// The decoded image was released and no reader holds it. Decode it
+		// again while holding the payload lock, so that concurrent readers of
+		// the same table wait for one decode instead of decoding in
+		// parallel.
+
+		image = DecodePayloadImage (*payload);
+
+		payload->fWeakImage = image;
+
+		}
+
+	// Let the residency hook decide whether to keep the new image resident.
+	// Called outside the payload lock (see the lock order comment).
+
+	if (auto residency = dng_image_table_get_residency ())
+		{
+
+		residency->NoteDecoded (Fingerprint (), image);
+
+		}
+
+	return image;
+
+	}
+
+/*****************************************************************************/
+
+std::shared_ptr<const dng_memory_block> dng_image_table::CompressedData () const
+	{
+
+	const std::shared_ptr<dng_image_table_payload> payload = fPayload;
+
+	if (!payload)
+		return std::shared_ptr<const dng_memory_block> ();
+
+	const auto bytes = payload->CompressedBytes ();
+
+	return bytes ? bytes->Acquire () : std::shared_ptr<const dng_memory_block> ();
 
 	}
 
@@ -2853,28 +3579,46 @@ dng_host * dng_image_table::MakeHost (dng_abort_sniffer *sniffer) const
 
 /*****************************************************************************/
 
+uint64 dng_image_table::MaxDecodedImageBytes () const
+	{
+
+	// CR-4208475 U-M5: The default host's dng_simple_image sizes its buffer
+	// as a uint32, so it could not hold a larger image anyway. Tables whose
+	// hosts make larger images override this policy.
+
+	return uint64 (4) << 30;
+
+	}
+
+/*****************************************************************************/
+
 dng_fingerprint dng_image_table::ComputeFingerprint () const
 	{
+
+	if (!fPayload)
+		{
+		return dng_fingerprint ();
+		}
 
 	// If we're using lossy compression, then fingerprint the (compressed)
 	// stream itself, including the header.
 
-	if (fCompressedData)
+	if (fPayload->CompressedBytes ())
 		{
 		
 		AutoPtr<dng_host> host (MakeHost (nullptr));
 		
 		dng_memory_stream tempStream (host->Allocator ());
 
+		tempStream.SetLittleEndian ();
+		
 		PutStream (tempStream, true);
 
 		tempStream.Flush ();
 
 		tempStream.SetReadPosition (0);
 		
-		dng_md5_printer_stream stream;
-
-		stream.SetLittleEndian ();
+		dng_md5_printer_le_stream stream;
 
 		tempStream.CopyToStream (stream,
 								 tempStream.Length ());
@@ -2887,34 +3631,34 @@ dng_fingerprint dng_image_table::ComputeFingerprint () const
 
 	// Otherwise fingerprint the image itself (uncompressed case).
 
-	if (fImage.get ())
+	const std::shared_ptr<const dng_image> image = ShareImage ();
+
+	if (image)
 		{
 		
 		AutoPtr<dng_host> host (MakeHost (nullptr));
 		
-		dng_md5_printer_stream stream;
-
-		stream.SetLittleEndian ();
+		dng_md5_printer_le_stream stream;
 
 		stream.Put_uint32 (btt_ImageTable);
 
 		stream.Put_uint32 (kImageTableVersion);
 
-		stream.Put_int32 (fImage->Bounds ().t);
-		stream.Put_int32 (fImage->Bounds ().l);
-		stream.Put_int32 (fImage->Bounds ().b);
-		stream.Put_int32 (fImage->Bounds ().r);
+		stream.Put_int32 (image->Bounds ().t);
+		stream.Put_int32 (image->Bounds ().l);
+		stream.Put_int32 (image->Bounds ().b);
+		stream.Put_int32 (image->Bounds ().r);
 		
-		stream.Put_uint32 (fImage->Planes ());
+		stream.Put_uint32 (image->Planes ());
 
-		stream.Put_uint32 (fImage->PixelType ());
+		stream.Put_uint32 (image->PixelType ());
 
 		dng_fingerprint imageDigest = dng_negative::FindFastImageDigest
 													(*host,
-													 *fImage,
-													 fImage->PixelType ());
+													 *image,
+													 image->PixelType ());
 													 
-		stream.Put (imageDigest.data, 16);
+		stream.Put (imageDigest);
 
 		return stream.Result ();
 
@@ -2926,7 +3670,8 @@ dng_fingerprint dng_image_table::ComputeFingerprint () const
 
 /*****************************************************************************/
 
-static void CheckImageTableIFD (const dng_ifd &ifd)
+static void CheckImageTableIFD (const dng_ifd &ifd,
+								uint64 maxDecodedBytes)
 	{
 	
 	dng_rect bounds = ifd.Bounds ();
@@ -2953,45 +3698,33 @@ static void CheckImageTableIFD (const dng_ifd &ifd)
 		ThrowBadFormat ();
 		}
 
+	// CR-4208475 U-M5: Bound the decoded size before anything is allocated.
+	// The sides, planes, and sample size were bounded above, so this
+	// product cannot overflow.
+
+	const uint64 decodedBytes = (uint64) bounds.W () *
+								(uint64) bounds.H () *
+								(uint64) planes *
+								(uint64) TagTypeSize (pixelType);
+
+	if (decodedBytes > maxDecodedBytes)
+		{
+		ThrowBadFormat ("Image table exceeds the decoded-size limit");
+		}
+
 	}
 
 /*****************************************************************************/
 
-bool dng_image_table::GetStream (dng_stream &stream)
+void dng_image_table::DecodeCodestream (dng_host &host,
+										dng_stream &subStream,
+										AutoPtr<dng_image> &image,
+										uint32 &compressionType) const
 	{
-	
-	AutoPtr<dng_host> host (MakeHost (stream.Sniffer ()));
-	
-	if (stream.Get_uint32 () != btt_ImageTable)
-		{
-		return false;
-		}
-
-	if (stream.Get_uint32 () != kImageTableVersion)
-		{
-		ThrowBadFormat ("Unknown image table version");
-		}
-		
-	dng_point imageTL;
-	
-	imageTL.v = stream.Get_int32 ();
-	imageTL.h = stream.Get_int32 ();
-	
-	if (!stream.Data ())
-		{
-		ThrowProgramError ("Not a memory stream");
-		}
-	
-	dng_stream subStream ((uint8 *) stream.Data () + stream.Position (),
-						  (uint32) (stream.Length () - stream.Position ()));
-						  
-	subStream.SetSniffer (stream.Sniffer ());
-
-	AutoPtr<dng_image> image;
 
 	dng_info jxlInfo;
 
-	if (ParseJXL (*host,
+	if (ParseJXL (host,
 				  subStream,
 				  jxlInfo,
 				  true,						 // bare codestream
@@ -3005,7 +3738,8 @@ bool dng_image_table::GetStream (dng_stream &stream)
 			ThrowBadFormat ();
 			}
 
-		CheckImageTableIFD (*jxlInfo.fIFD [0]);
+		CheckImageTableIFD (*jxlInfo.fIFD [0],
+							MaxDecodedImageBytes ());
 		
 		subStream.SetReadPosition (0);
 
@@ -3013,11 +3747,16 @@ bool dng_image_table::GetStream (dng_stream &stream)
 
 		decoder.fNeedBoxMeta = false;
 
-		decoder.Decode (*host, subStream);
+		// CR-4208475 U-M5: The parsed IFD might not match what the decoder
+		// actually reads, so also bound the actual decode.
+
+		decoder.fMaxDecodedBytes = MaxDecodedImageBytes ();
+
+		decoder.Decode (host, subStream);
 
 		image.Reset (decoder.fMainImage.Release ());
 
-		fCompressionType = ccJXL;
+		compressionType = ccJXL;
 		
 		}
 
@@ -3028,9 +3767,9 @@ bool dng_image_table::GetStream (dng_stream &stream)
 
 		dng_info info;
 		
-		info.Parse (*host, subStream);
+		info.Parse (host, subStream);
 
-		info.PostParse (*host);
+		info.PostParse (host);
 
 		if (info.fMagic != 42)
 			{
@@ -3044,28 +3783,302 @@ bool dng_image_table::GetStream (dng_stream &stream)
 
 		const dng_ifd &ifd = *info.fIFD [0];
 
-		CheckImageTableIFD (ifd);
+		CheckImageTableIFD (ifd, MaxDecodedImageBytes ());
 
-		image.Reset (host->Make_dng_image (ifd.Bounds (),
-										   ifd.fSamplesPerPixel,
-										   ifd.PixelType ()));
+		// CR-4209661 T-H1: The shared-buffer image reader assumes uniform
+		// per-plane sample sizes and a consistent strip/tile layout. Apply
+		// the same reader validation used by other image decode entry
+		// points before allocating the image or decoding any pixels.
+
+		if (!ifd.CanRead ())
+			{
+			ThrowBadFormat ();
+			}
+
+		image.Reset (host.Make_dng_image (ifd.Bounds (),
+										  ifd.fSamplesPerPixel,
+										  ifd.PixelType ()));
 												   
-		ifd.ReadImage (*host,
+		ifd.ReadImage (host,
 					   subStream,
 					   *image);
 
-		fCompressionType = ifd.fCompression;
+		compressionType = ifd.fCompression;
 		
 		} // JXL vs TIFF
 
-	// Grab a copy of the (lossy) compressed data.
+	if (!image.Get ())
+		{
+		ThrowBadFormat ();
+		}
 
-	if (fCompressionType == ccJXL)
+	}
+
+/*****************************************************************************/
+
+std::shared_ptr<const dng_image> dng_image_table::DecodePayloadImage
+	(const dng_image_table_payload &payload) const
+	{
+
+	// Caller holds payload.fMutex.
+
+	DNG_REQUIRE (payload.fCompressed, "Missing image table bytes");
+
+	AutoPtr<dng_host> host (MakeHost (nullptr));
+
+	const std::shared_ptr<const dng_memory_block> block =
+		payload.fCompressed->Acquire ();
+
+	DNG_REQUIRE (block, "Missing image table bytes");
+
+	dng_stream stream (block->Buffer (),
+					   block->LogicalSize ());
+
+	AutoPtr<dng_image> image;
+
+	uint32 compressionType = 0;
+
+	DecodeCodestream (*host,
+					  stream,
+					  image,
+					  compressionType);
+
+	// Apply the same origin offset as the original read (see GetStream).
+
+	if (payload.fBounds.TL () != dng_point (0, 0))
+		{
+
+		AutoPtr<dng_image> tempImage (image->Clone ());
+
+		tempImage->Offset (payload.fBounds.TL ());
+
+		image.Reset (tempImage.Release ());
+
+		}
+
+	if (image->Bounds	 () != payload.fBounds ||
+		image->Planes	 () != payload.fPlanes ||
+		image->PixelType () != payload.fPixelType)
+		{
+
+		ThrowBadFormat ("Decoded image table does not match its properties");
+
+		}
+
+	return std::shared_ptr<const dng_image> (image.Release ());
+
+	}
+
+/*****************************************************************************/
+
+// CR-4208475 U-L17: Throws unless an image table, decoded or parsed, has the
+// fingerprint and properties that a packed table claims for it.
+
+static void CheckPackedImageTableMatch (const dng_fingerprint &actualDigest,
+										const dng_point &actualSize,
+										uint32 actualPlanes,
+										uint32 actualPixelType,
+										const dng_fingerprint &digest,
+										const dng_point &size,
+										uint32 planes,
+										uint32 pixelType)
+	{
+
+	if (actualDigest != digest)
+		{
+		ThrowBadFormat ("Packed image table does not match its digest");
+		}
+
+	if (actualSize		!= size	  ||
+		actualPlanes	!= planes ||
+		actualPixelType != pixelType)
+		{
+		ThrowBadFormat ("Packed image table does not match its properties");
+		}
+
+	}
+
+/*****************************************************************************/
+
+void dng_image_table::VerifyBinary (dng_host &host,
+									const dng_memory_block &block,
+									const dng_fingerprint &digest,
+									const dng_point &size,
+									uint32 planes,
+									uint32 pixelType)
+	{
+
+	DNG_REQUIRE (!fPayload && !Fingerprint ().IsValid (),
+				 "VerifyBinary requires a new table");
+
+	// The header that GetStream reads: type, version, and image origin.
+
+	const uint32 kHeaderBytes = 16;
+
+	if (block.LogicalSize () < kHeaderBytes)
+		{
+		ThrowBadFormat ("Packed image table is too short");
+		}
+
+	dng_stream stream (block.Buffer (),
+					   block.LogicalSize ());
+
+	stream.SetLittleEndian ();
+
+	stream.SetSniffer (host.Sniffer ());
+
+	if (stream.Get_uint32 () != btt_ImageTable ||
+		stream.Get_uint32 () != kImageTableVersion)
+		{
+		ThrowBadFormat ("Packed image table holds no image table");
+		}
+
+	const uint8 *codestream = block.Buffer_uint8 () + kHeaderBytes;
+
+	const uint32 codestreamBytes = block.LogicalSize () - kHeaderBytes;
+
+	// A codestream that does not start like a bare JPEG XL one is read by
+	// DecodeCodestream as TIFF, with these same header checks. When its
+	// first IFD is JPEG XL compressed, GetStream keeps these bytes in the
+	// payload, so ComputeFingerprint hashes exactly this block, and the
+	// decoded image takes this IFD's bounds, planes, and pixel type. So
+	// compare those, without decoding any pixels.
+
+	const bool bareJXL = codestreamBytes >= 2 &&
+						 codestream [0] == 0xFF &&
+						 codestream [1] == 0x0A;
+
+	if (!bareJXL)
+		{
+
+		dng_stream subStream (codestream,
+							  codestreamBytes);
+
+		subStream.SetSniffer (host.Sniffer ());
+
+		dng_info info;
+
+		info.Parse (host, subStream);
+
+		info.PostParse (host);
+
+		if (info.fMagic == 42 &&
+			info.IFDCount () >= 1 &&
+			info.fIFD [0]->fCompression == ccJXL)
+			{
+
+			const dng_ifd &ifd = *info.fIFD [0];
+
+			CheckImageTableIFD (ifd, MaxDecodedImageBytes ());
+
+			if (!ifd.CanRead ())
+				{
+				ThrowBadFormat ();
+				}
+
+			dng_md5_printer_le_stream printer;
+
+			printer.Put (block.Buffer (),
+						 block.LogicalSize ());
+
+			CheckPackedImageTableMatch (printer.Result (),
+										ifd.Bounds ().Size (),
+										ifd.fSamplesPerPixel,
+										ifd.PixelType (),
+										digest,
+										size,
+										planes,
+										pixelType);
+
+			return;
+
+			}
+
+		}
+
+	// Any other table is fingerprinted from its decoded pixels, or is a
+	// bare JPEG XL codestream whose image only the decoder determines, so
+	// decode it into this table. Calling GetStream and ComputeFingerprint
+	// directly, rather than DecodeFromBinary, keeps this table out of the
+	// image table cache.
+
+	stream.SetReadPosition (0);
+
+	if (!GetStream (stream) || !fPayload)
+		{
+		ThrowBadFormat ("Packed image table holds no image table");
+		}
+
+	CheckPackedImageTableMatch (ComputeFingerprint (),
+								fPayload->Bounds ().Size (),
+								fPayload->Planes (),
+								fPayload->PixelType (),
+								digest,
+								size,
+								planes,
+								pixelType);
+
+	}
+
+/*****************************************************************************/
+
+bool dng_image_table::GetStream (dng_stream &stream)
+	{
+
+	AutoPtr<dng_host> host (MakeHost (stream.Sniffer ()));
+
+	if (stream.Get_uint32 () != btt_ImageTable)
+		{
+		return false;
+		}
+
+	if (stream.Get_uint32 () != kImageTableVersion)
+		{
+		ThrowBadFormat ("Unknown image table version");
+		}
+
+	dng_point imageTL;
+
+	imageTL.v = stream.Get_int32 ();
+	imageTL.h = stream.Get_int32 ();
+
+	if (!stream.Data ())
+		{
+		ThrowProgramError ("Not a memory stream");
+		}
+
+	dng_stream subStream ((uint8 *) stream.Data () + stream.Position (),
+						  (uint32) (stream.Length () - stream.Position ()));
+
+	subStream.SetSniffer (stream.Sniffer ());
+
+	AutoPtr<dng_image> image;
+
+	uint32 compressionType = 0;
+
+	DecodeCodestream (*host,
+					  subStream,
+					  image,
+					  compressionType);
+
+	std::shared_ptr<dng_image_table_payload> payload (new dng_image_table_payload);
+
+	payload->fCompressionType = compressionType;
+
+	// Grab a copy of the (lossy) compressed data. The decoded image is then
+	// exactly reproducible from these bytes.
+
+	if (compressionType == ccJXL)
 		{
 
 		subStream.SetReadPosition (0);
 
-		fCompressedData.reset (subStream.AsMemoryBlock (host->Allocator ()));
+		std::shared_ptr<const dng_memory_block> block
+			(subStream.AsMemoryBlock (host->Allocator ()));
+
+		payload->fCompressed = WrapImageTableBytes (block);
+
+		payload->fDecodedMatchesCompressed = true;
 
 		}
 		
@@ -3079,8 +4092,18 @@ bool dng_image_table::GetStream (dng_stream &stream)
 		image.Reset (tempImage.Release ());
 		
 		}
-					  
-	fImage = std::shared_ptr<const dng_image> (image.Release ());
+
+	payload->fBounds	= image->Bounds	   ();
+	payload->fPlanes	= image->Planes	   ();
+	payload->fPixelType = image->PixelType ();
+
+	payload->fStrongImage.reset (image.Release ());
+
+	payload->fWeakImage = payload->fStrongImage;
+
+	fPayload = payload;
+
+	fPinnedImage.reset ();
 	
 	return true;
 		
@@ -3107,16 +4130,44 @@ void dng_image_table::PutCompressedStream (dng_stream &stream,
 										   const dng_image_table_compression_info &info) const
 	{
 
+	const std::shared_ptr<dng_image_table_payload> payload = fPayload;
+
+	DNG_REQUIRE (payload, "Called PutCompressedStream on invalid image table");
+
 	AutoPtr<dng_host> host (MakeHost (stream.Sniffer ()));
 	
 	stream.Put_uint32 (btt_ImageTable);
 
 	stream.Put_uint32 (kImageTableVersion);
 
-	stream.Put_int32 (fImage->Bounds ().t);
-	stream.Put_int32 (fImage->Bounds ().l);
+	stream.Put_int32 (payload->Bounds ().t);
+	stream.Put_int32 (payload->Bounds ().l);
 	
-	const dng_image *tiffImage = fImage.get ();
+	// If we have compressed data, then just write that directly. This never
+	// needs the decoded image (CR-4209840).
+
+	if (const auto compressed = payload->CompressedBytes ())
+		{
+
+		const std::shared_ptr<const dng_memory_block> block =
+			compressed->Acquire ();
+
+		DNG_REQUIRE (block, "Missing image table bytes");
+
+		stream.Put (block->Buffer		(),
+					block->LogicalSize ());
+
+		return;
+
+		}
+
+	// Otherwise use the provided compression info.
+
+	const std::shared_ptr<const dng_image> image = ShareImage ();
+
+	DNG_REQUIRE (image, "Missing image table image");
+
+	const dng_image *tiffImage = image.get ();
 	
 	AutoPtr<dng_image> tempImage;
 
@@ -3125,51 +4176,42 @@ void dng_image_table::PutCompressedStream (dng_stream &stream,
 		
 		tempImage.Reset (tiffImage->Clone ());
 		
-		tempImage->Offset (dng_point (0, 0) - fImage->Bounds ().TL ());
+		tempImage->Offset (-image->Bounds ().TL ());
 		
 		tiffImage = tempImage.Get ();
 		
 		}
-	
-	// If we have compressed data, then just write that directly.
 
-	if (fCompressedData)
+	dng_memory_stream tempStream (host->Allocator ());
+
+	tempStream.SetLittleEndian ();
+
+	info.Compress (*host,
+				   tempStream,
+				   *tiffImage);
+
+	// Remember the compressed data, so that later writes reproduce the same
+	// bytes. The in-memory image stays the original (pre-compression) image,
+	// so fDecodedMatchesCompressed stays false.
+
+	if (info.Type () != 0)
 		{
-
-		// printf ("--- writing compressed\n");
 		
-		stream.Put (fCompressedData->Buffer		 (),
-					fCompressedData->LogicalSize ());
-		
-		}
-
-	// Otherwise use the provided compression info.
-
-	else 
-		{
-
-		dng_memory_stream tempStream (host->Allocator ());
-
-		info.Compress (*host,
-					   tempStream,
-					   *tiffImage);
-
-		// Remember the compressed data.
-
-		if (info.Type () != 0)
-			{
-			
-			tempStream.SetReadPosition (0);
-
-			fCompressedData.reset (tempStream.AsMemoryBlock (host->Allocator ()));
-			
-			}
-
 		tempStream.SetReadPosition (0);
 
-		tempStream.CopyToStream (stream, tempStream.Length ());
+		std::shared_ptr<const dng_memory_block> block
+			(tempStream.AsMemoryBlock (host->Allocator ()));
+
+		dng_lock_std_mutex lock (payload->fMutex);
+
+		if (!payload->fCompressed)
+			payload->fCompressed = WrapImageTableBytes (block);
 
 		}
+
+	tempStream.SetReadPosition (0);
+
+	tempStream.CopyToStream (stream, tempStream.Length ());
 		
 	}
 
@@ -3179,9 +4221,12 @@ void dng_image_table::CompressImage (const dng_image_table_compression_info &inf
 									 dng_abort_sniffer *sniffer)
 	{
 
-	fCompressionType = info.Type ();
+	// The payload is newly created by SetImage and not shared yet.
 
-	if (!fImage			  ||
+	if (fPayload)
+		fPayload->fCompressionType = info.Type ();
+
+	if (!fPayload		  ||
 		info.Type () == 0 ||
 		info.Type () == ccUncompressed)
 		{
@@ -3195,6 +4240,8 @@ void dng_image_table::CompressImage (const dng_image_table_compression_info &inf
 	AutoPtr<dng_host> host (MakeHost (sniffer));
 
 	dng_memory_stream tempStream (host->Allocator ());
+
+	tempStream.SetLittleEndian ();
 
 	tempStream.SetSniffer (sniffer);
 
@@ -3216,7 +4263,8 @@ void dng_image_table::CompressImage (const dng_image_table_compression_info &inf
 
 	GetStream (readStream);
 
-	fCompressionType = info.Type ();
+	if (fPayload)
+		fPayload->fCompressionType = info.Type ();
 
 	}
 
@@ -3225,11 +4273,9 @@ void dng_image_table::CompressImage (const dng_image_table_compression_info &inf
 void dng_image_table::SetData (const dng_image_table_data &data)
 	{
 	
-	fImage           = data.fImage;
+	fPayload = data.fPayload;
 
-	fCompressedData  = data.fCompressedData;
-
-	fCompressionType = data.fCompressionType;
+	fPinnedImage.reset ();
 	
 	}
 
@@ -3238,12 +4284,30 @@ void dng_image_table::SetData (const dng_image_table_data &data)
 void dng_image_table::GetData (dng_image_table_data &data) const
 	{
 	
-	data.fImage			  = fImage;
-
-	data.fCompressedData  = fCompressedData;
-
-	data.fCompressionType = fCompressionType;
+	data.fPayload = fPayload;
 	
+	}
+
+/*****************************************************************************/
+
+void dng_image_table::AdoptFingerprint (const dng_fingerprint &fingerprint)
+	{
+
+	if (!fPayload || !fingerprint.IsValid () || Fingerprint () == fingerprint)
+		return;
+
+	// Share the cached data for this fingerprint if present; otherwise add
+	// this table's data to the cache under the fingerprint.
+
+	if (!ExtractFromCache (fingerprint))
+		{
+
+		SetFingerprintDirect (fingerprint);
+
+		dng_big_table_cache::Add (&gImageTableCache, *this);
+
+		}
+
 	}
 
 /*****************************************************************************/
@@ -3322,7 +4386,7 @@ bool dng_packed_image_table::IsValid () const
 uint32 dng_packed_image_table::PackedBytes () const
 	{
 			
-	return fBlock ? fBlock->LogicalSize () : 0;
+	return fBlock ? fBlock->Size () : 0;
 			
 	}
 
@@ -3458,23 +4522,43 @@ void dng_packed_image_table::Unpack (dng_abort_sniffer *sniffer)
 			
 	AutoPtr<dng_image_table> table (MakeTable ());
 
+	// May read spilled bytes back from disk (CR-4209840).
+
+	const std::shared_ptr<const dng_memory_block> block = fBlock->Acquire ();
+
+	DNG_REQUIRE (block, "Cannot unpack invalid block");
+
 	if (!table->DecodeFromBinary (*host,
-								  fBlock->Buffer_uint8 (),
-								  fBlock->LogicalSize ()))
+								  block->Buffer_uint8 (),
+								  block->LogicalSize ()))
 		{
 
 		ThrowBadFormat ("Could not Unpack block to cr_image_table");
 				
 		}
 
-	fTable.reset (table.Release ());
+	// CR-4208475 U-L17: Publish the decoded table only if it is the table
+	// that this packed table claims to hold. A mismatch was only reported
+	// in debug builds before, and the mismatched table was used.
 
-	if (fTable->Fingerprint () != fTableDigest)
+	const std::shared_ptr<dng_image_table_payload> payload =
+		table->Payload ();
+
+	if (!payload)
 		{
-				
-		DNG_REPORT ("fTableDigest does not match table fingerprint");
-				
+		ThrowBadFormat ("Could not Unpack block to cr_image_table");
 		}
+
+	CheckPackedImageTableMatch (table->Fingerprint (),
+								payload->Bounds ().Size (),
+								payload->Planes (),
+								payload->PixelType (),
+								fTableDigest,
+								fSize,
+								fPlanes,
+								fPixelType);
+
+	fTable.reset (table.Release ());
 
 	#if 0
 	fSize	   = Image ().Size ();
@@ -3494,14 +4578,26 @@ void dng_packed_image_table::Pack (dng_abort_sniffer *sniffer)
 	DNG_REQUIRE (IsValidUnpacked (),
 				 "Cannot pack invalid table");
 
+	// CR-4208475 U-L17: AdoptBlock may attach these bytes to the shared
+	// packed cache entry for this fingerprint, so they must encode the
+	// table with that fingerprint.
+
+	DNG_REQUIRE (fTable->Fingerprint () == Fingerprint (),
+				 "Cannot pack a table that does not match its fingerprint");
+
 	AutoPtr<dng_host> host (MakeHost (sniffer));
 
 	uint32 compressedSize = 0;
 
-	fBlock.reset (fTable->EncodeAsBinary (host->Allocator (),
-										  compressedSize));
+	std::shared_ptr<const dng_memory_block> block
+		(fTable->EncodeAsBinary (host->Allocator (),
+								 compressedSize));
+
+	fBlock = WrapImageTableBytes (block);
 
 	fTable.reset ();
+
+	fBlock = gPackedImageTableCache.AdoptBlock (Fingerprint (), fBlock);
 
 	}
 
@@ -3516,37 +4612,41 @@ bool dng_packed_image_table::GetStream (dng_stream &stream)
 	if (stream.Get_uint32 () != kPackedImageTableVersion)
 		ThrowBadFormat ("Unknown packed image table version");
 
-	// Clear the table.
-
-	fTable.reset ();
+	// CR-4208475 U-L17: Read into locals, and change this table only after
+	// its bytes are verified below, so that a rejected stream leaves it as
+	// it was, not its old bytes under the stream's digest and properties.
 
 	// Read digest.
 
-	stream.Get (fTableDigest.data, 16);
+	dng_fingerprint tableDigest;
+
+	stream.Get (tableDigest);
 
 	// Read size.
 
-	fSize.h = int32 (stream.Get_uint32 ());
-	fSize.v = int32 (stream.Get_uint32 ());
+	dng_point size;
 
-	if (fSize.h <= 0)
+	size.h = int32 (stream.Get_uint32 ());
+	size.v = int32 (stream.Get_uint32 ());
+
+	if (size.h <= 0)
 		ThrowBadFormat ("Invalid size.h in packed image table");
 
-	if (fSize.v <= 0)
+	if (size.v <= 0)
 		ThrowBadFormat ("Invalid size.v in packed image table");
 
 	// Read planes.
 
-	fPlanes = stream.Get_uint32 ();
+	const uint32 planes = stream.Get_uint32 ();
 
-	if (fPlanes == 0 || fPlanes > kMaxColorPlanes)
+	if (planes == 0 || planes > kMaxColorPlanes)
 		ThrowBadFormat ("Invalid planes in packed image table");
 
 	// Read pixel type.
 
-	fPixelType = stream.Get_uint32 ();
+	const uint32 pixelType = stream.Get_uint32 ();
 
-	if (fPixelType == 0)
+	if (pixelType == 0)
 		ThrowBadFormat ("Invalid pixel type in packed image table");
 
 	// Read bytes of image table. Currently limit compressed image tables
@@ -3554,13 +4654,53 @@ bool dng_packed_image_table::GetStream (dng_stream &stream)
 
 	const uint32 bytes = stream.Get_uint32 ();
 
+	if (stream.Position () > stream.Length () ||
+		bytes > stream.Length () - stream.Position ())
+		{
+		ThrowBadFormat ("Invalid packed image table byte count");
+		}
+
 	AutoPtr<dng_host> host (MakeHost (stream.Sniffer ()));
 
 	AutoPtr<dng_memory_block> block (host->Allocate (bytes));
 
 	stream.Get (block->Buffer (), bytes);
 
-	fBlock.reset (block.Release ());
+	// CR-4208475 U-L17: The digest and properties above come from the
+	// stream, and RecomputeFingerprint then shares this table through the
+	// packed cache under that digest, where later tables with the same
+	// fingerprint take their bytes and properties from it. So check that
+	// the bytes hold that table before returning.
+
+		{
+
+		AutoPtr<dng_image_table> table (MakeTable ());
+
+		table->VerifyBinary (*host,
+							 *block,
+							 tableDigest,
+							 size,
+							 planes,
+							 pixelType);
+
+		}
+
+	std::shared_ptr<const dng_memory_block> verified (block.Release ());
+
+	std::shared_ptr<const dng_image_table_bytes> bytesHolder =
+		WrapImageTableBytes (verified);
+
+	// Publish the verified table. Nothing below throws.
+
+	fTable.reset ();
+
+	fTableDigest = tableDigest;
+
+	fSize	   = size;
+	fPlanes	   = planes;
+	fPixelType = pixelType;
+
+	fBlock = bytesHolder;
 
 	return true;
 
@@ -3585,7 +4725,7 @@ void dng_packed_image_table::PutStream (dng_stream &stream,
 
 	// Write digest.
 
-	stream.Put (fTableDigest.data, 16);
+	stream.Put (fTableDigest);
 
 	// Write properties.
 
@@ -3601,7 +4741,7 @@ void dng_packed_image_table::PutStream (dng_stream &stream,
 	std::shared_ptr<const dng_memory_block> block;
 
 	if (fBlock)
-		block = fBlock;
+		block = fBlock->Acquire ();
 
 	// Otherwise, first encode the table into a temporary block.
 
@@ -3948,13 +5088,33 @@ void dng_masked_rgb_table::CheckGamutExtension (dng_rgb_table::gamut_enum gamut)
 
 /*****************************************************************************/
 
+static void RequireRGBTablesBytes (dng_stream &stream,
+								   uint64 tagEnd,
+								   uint32 byteCount)
+	{
+
+	if (stream.Position () > tagEnd ||
+		byteCount > tagEnd - stream.Position ())
+		{
+		ThrowBadFormat ("Truncated RGBTables tag");
+		}
+
+	}
+
+/*****************************************************************************/
+
 void dng_masked_rgb_table::GetStream (dng_host &host,
-									  dng_stream &stream)
+									  dng_stream &stream,
+									  uint64 tagEnd)
 	{
 	
 	// Read LengthTableSemanticName and TableSemanticName.
 
+	RequireRGBTablesBytes (stream, tagEnd, 2);
+
 	uint16 nameLen = stream.Get_uint16 ();
+
+	RequireRGBTablesBytes (stream, tagEnd, nameLen);
 
 	dng_memory_data nameData (nameLen + 1);
 
@@ -3965,6 +5125,8 @@ void dng_masked_rgb_table::GetStream (dng_host &host,
 	fTableSemanticName.Set (nameData.Buffer_char ());
 
 	// Read Divisions.
+
+	RequireRGBTablesBytes (stream, tagEnd, 5);
 
 	uint32 divisions = (uint32) stream.Get_uint8 ();
 
@@ -4012,6 +5174,8 @@ void dng_masked_rgb_table::GetStream (dng_host &host,
 	uint32 dstBytes = divisions * divisions * divisions * 4 * 2;
 
 	dng_ref_counted_block samples;
+
+	RequireRGBTablesBytes (stream, tagEnd, srcBytes);
 
 	samples.Allocate (dstBytes);
 
@@ -4304,38 +5468,35 @@ void dng_masked_rgb_table::PutStream (dng_stream &stream) const
 
 /*****************************************************************************/
 
-void dng_masked_rgb_table::AddDigest (dng_md5_printer &printer) const
+void dng_masked_rgb_table::AddDigest (dng_md5_printer_stream &printer) const
 	{
 
 	// Header.
 
-	printer.Process ("dng_masked_rgb_table", 20);
+	printer.ProcessPtr ("dng_masked_rgb_table", 20);
 
 	// Name.
 
 	uint32 nameLen = SemanticName ().Length ();
 	
-	printer.Process (&nameLen,
-					 (uint32) sizeof (nameLen));
+	printer.Put_uint32 (nameLen);
 
 	if (nameLen > 0)
 		{
 		
-		printer.Process (SemanticName ().Get (), nameLen);
+		printer.ProcessPtr (SemanticName ().Get (), nameLen);
 		
 		}
 
 	// Pixel type.
 
-	printer.Process (&fPixelType,
-					 (uint32) sizeof (fPixelType));
+	printer.Put_uint32 (fPixelType);
 
 	// Table digest.
 	
 	dng_fingerprint tableDigest = fTable.Fingerprint ();
 
-	printer.Process (tableDigest.data,
-					 sizeof (tableDigest.data));
+	printer.Process (tableDigest);
 	
 	}
 
@@ -4358,6 +5519,8 @@ void dng_masked_rgb_table_render_data::Initialize (const dng_negative &negative,
 		return;
 
 	fUseSequentialMethod = tables.UseSequentialMethod ();
+
+	fInputDigest.Clear (); // Null fingerprint for profile case
 
 	// Find correspondence between RGBTables and SemanticMasks tags. It is
 	// still possible that we have a NOP situation if every table uses a mask
@@ -4815,19 +5978,18 @@ void dng_masked_rgb_tables::Validate () const
 
 /*****************************************************************************/
 
-void dng_masked_rgb_tables::AddDigest (dng_md5_printer &printer) const
+void dng_masked_rgb_tables::AddDigest (dng_md5_printer_stream &printer) const
 	{
 
 	// Header.
 	
-	printer.Process ("dng_masked_rgb_tables", 21);
+	printer.ProcessPtr ("dng_masked_rgb_tables", 21);
 
 	// Number of tables.
 
-	uint32 numTables = (uint32) fTables.size ();
+	const uint32 numTables = (uint32) fTables.size ();
 
-	printer.Process (&numTables,
-					 (uint32) sizeof (numTables));
+	printer.Put_uint32 (numTables);
 
 	// Process each table.
 
@@ -4838,8 +6000,7 @@ void dng_masked_rgb_tables::AddDigest (dng_md5_printer &printer) const
 
 	// Composite method.
 
-	printer.Process (&fCompositeMethod,
-					 (uint32) sizeof (fCompositeMethod));
+	printer.Put_uint32 (uint32 (fCompositeMethod));
 
 	}
 
@@ -4869,10 +6030,21 @@ void dng_masked_rgb_tables::PutStream (dng_stream &stream) const
 
 dng_masked_rgb_tables * dng_masked_rgb_tables::GetStream (dng_host &host,
 														  dng_stream &stream,
-														  const bool isDraft)
+														  const bool isDraft,
+														  uint32 tagCount)
 	{
 
+	const uint64 tagEnd = SafeUint64Add (stream.Position (),
+										 (uint64) tagCount);
+
+	if (tagEnd > stream.Length ())
+		{
+		ThrowBadFormat ("Invalid RGBTables tag count");
+		}
+
 	// Read number of tables.
+
+	RequireRGBTablesBytes (stream, tagEnd, 4);
 
 	uint32 numTables = stream.Get_uint32 ();
 
@@ -4898,7 +6070,9 @@ dng_masked_rgb_tables * dng_masked_rgb_tables::GetStream (dng_host &host,
 
 	if (!isDraft)
 		{
-		
+
+		RequireRGBTablesBytes (stream, tagEnd, 4);
+
 		method = (composite_method) stream.Get_uint32 ();
 
 		if (method != kWeightedSum &&
@@ -4920,7 +6094,7 @@ dng_masked_rgb_tables * dng_masked_rgb_tables::GetStream (dng_host &host,
 		
 		t.reset (new dng_masked_rgb_table);
 
-		t->GetStream (host, stream);
+		t->GetStream (host, stream, tagEnd);
 		
 		}
 
@@ -5280,15 +6454,14 @@ void dng_rgb_to_rgb_table_data::Process_32 (dng_pixel_buffer &buffer,
 
 /*****************************************************************************/
 
-void dng_rgb_to_rgb_table_data::AddDigest (dng_md5_printer &printer) const
+void dng_rgb_to_rgb_table_data::AddDigest (dng_md5_printer_stream &printer) const
 	{
 
 		{
 
 		const dng_fingerprint tableFingerPrint = fTable.Fingerprint ();
 
-		printer.Process (tableFingerPrint.data,
-						 dng_fingerprint::kDNGFingerprintSize);
+		printer.Process (tableFingerPrint);
 
 		}
 
@@ -5298,8 +6471,19 @@ void dng_rgb_to_rgb_table_data::AddDigest (dng_md5_printer &printer) const
 		for (uint32 i = 0; i < 3; i++)
 			{
 
+			#if 1
+
+			static_assert (sizeof (fEncodeMatrix [i] [0]) == 8, "matrix coeffs not 8 bytes");
+
+			printer.Put_swap8 (fEncodeMatrix [i], uint32 (3 * sizeof (fEncodeMatrix [i] [0])));
+			printer.Put_swap8 (fDecodeMatrix [i], uint32 (3 * sizeof (fEncodeMatrix [i] [0])));
+
+			#else
+
 			printer.Process (fEncodeMatrix [i], 3 * sizeof (fEncodeMatrix [i] [0]));
 			printer.Process (fDecodeMatrix [i], 3 * sizeof (fEncodeMatrix [i] [0]));
+
+			#endif
 
 			}
 
@@ -5308,12 +6492,26 @@ void dng_rgb_to_rgb_table_data::AddDigest (dng_md5_printer &printer) const
 	if (fEncodeTable.Get () && fDecodeTable.Get ())
 		{
 
+		#if 1
+
+		static_assert (sizeof (fEncodeTable->Table () [0]) == 4, "table data not 4 bytes");
+
+		printer.Put_swap4 (fEncodeTable->Table (),
+						   uint32 ((2 + fEncodeTable->Count ()) * sizeof (fEncodeTable->Table () [0])));
+
+		printer.Put_swap4 (fDecodeTable->Table (),
+						   uint32 ((2 + fEncodeTable->Count ()) * sizeof (fEncodeTable->Table () [0])));
+
+		#else
+
 		printer.Process (fEncodeTable->Table (),
 						 (2 + fEncodeTable->Count ()) * sizeof (fEncodeTable->Table () [0]));
 
 		printer.Process (fDecodeTable->Table (),
 						 (2 + fEncodeTable->Count ()) * sizeof (fEncodeTable->Table () [0]));
 
+		#endif
+		
 		}
 
 	if (fTable.Dimensions () != 3)
@@ -5322,9 +6520,20 @@ void dng_rgb_to_rgb_table_data::AddDigest (dng_md5_printer &printer) const
 		for (uint32 i = 0; i < 3; i++)
 			{
 
+			static_assert (sizeof (fTable1D [i]->Table () [0]) == 4, "table data not 4 bytes");
+
+			#if 1
+
+			printer.Put_swap4 (fTable1D [i]->Table (),
+							   uint32 ((2 + fTable1D [i]->Count ()) * sizeof (fTable1D [i]->Table () [0])));
+
+			#else
+
 			printer.Process (fTable1D [i]->Table (),
 							 (2 + fTable1D [i]->Count ()) * sizeof (fTable1D [i]->Table () [0]));
 
+			#endif
+			
 			}
 
 		}
@@ -5482,6 +6691,12 @@ void MoveBigTablesToDictionary (dng_xmp &xmp,
 					  XMP_NS_CRSS,
 					  nullptr,
 					  true);
+
+	xmp.IteratePaths (MoveBigTablesToDictionaryCallback,
+					  (void *) &context,
+					  XMP_NS_CRVC,
+					  nullptr,
+					  true);
 	
 	}
 
@@ -5496,7 +6711,9 @@ void DualParseXMP (dng_host &host,
 		
 	// Null pad XMP text so we can use string searching functions.
 	
-	AutoPtr<dng_memory_block> tempBlock (host.Allocate (blockSize + 1));
+	const uint32 paddedBlockSize = SafeUint32Add (blockSize, 1u);
+
+	AutoPtr<dng_memory_block> tempBlock (host.Allocate (paddedBlockSize));
 	
 	memcpy (tempBlock->Buffer (),
 			blockData,
@@ -5512,6 +6729,7 @@ void DualParseXMP (dng_host &host,
 	
 	dng_string ns_crs  ("crs:");
 	dng_string ns_crss ("crss:");
+	dng_string ns_crvc ("crvc:");
 
 	// Search for big tables in XMP using fast search.
 		
@@ -5544,10 +6762,16 @@ void DualParseXMP (dng_host &host,
 			{
 			
 			TableEntry entry;
+
+			// CR-4208475 Q-L2: Validate forward distances as offsets before
+			// forming pointers into an exactly sized caller allocation.
+
+			const size_t searchOffset = (size_t) (search - blockString);
+			const size_t searchBytes  = (size_t) blockSize - searchOffset;
 			
 			// Is the search result followed by a valid hex encoded fingerprint?
 			
-			if (search + 6 + 32 > blockString + blockSize)
+			if (searchBytes < 6 + 32)
 				{
 				break;		// Too near end of xmp block to even fit fingerprint
 				}
@@ -5572,15 +6796,17 @@ void DualParseXMP (dng_host &host,
 				
 				}
 				
-			// Look for big tables in both the XMP_NS_CRS and XMP_NS_CRSS
-			// namespaces.
+			// Look for big tables in the edit, saved-settings, and
+			// Virtual Copy namespaces.
 			
 			bool foundTable = false;
 			
-			for (uint32 nsIndex = 0; nsIndex < 2; nsIndex++)
+			for (uint32 nsIndex = 0; nsIndex < 3; nsIndex++)
 				{
 				
-				dng_string ns = (nsIndex == 0 ? ns_crs : ns_crss);
+				const dng_string &ns = nsIndex == 0
+					? ns_crs
+					: (nsIndex == 1 ? ns_crss : ns_crvc);
 				
 				int32 nsLength = ns.Length ();
 					
@@ -5594,7 +6820,7 @@ void DualParseXMP (dng_host &host,
 					 search [-nsLength - 1] == '\t' ||
 					 search [-nsLength - 1] == '\n' ||
 					 search [-nsLength - 1] == '\r') &&
-					search + 6 + 32 + 2 < blockString + blockSize &&
+					searchBytes > 6 + 32 + 2 &&
 					memcmp (search + 6 + 32, "=\"", 2) == 0)
 					{
 					
@@ -5628,7 +6854,7 @@ void DualParseXMP (dng_host &host,
 				if (search >= blockString + nsLength + 1 &&
 					memcmp (search - nsLength, ns.Get (), nsLength) == 0 &&
 					search [-nsLength - 1] == '<' &&
-					search + 6 + 32 + 1 < blockString + blockSize &&
+					searchBytes > 6 + 32 + 1 &&
 					search [6 + 32] == '>')
 					{
 					
@@ -5643,7 +6869,21 @@ void DualParseXMP (dng_host &host,
 										
 					// Find termination
 					
-					const char *endSearch = strstr (dataStart, endString.Get ());
+					// CR-4208475 U-M3: Encoded table text never contains '<'
+					// (see kEncodeTable), so the closing tag can only start at
+					// the first '<' after the data. Checking just there keeps
+					// the scan linear; a mismatch is a fast-path miss, and the
+					// normal XMP parse still sees the table.
+
+					const char *endSearch = strchr (dataStart, '<');
+
+					if (endSearch &&
+						strncmp (endSearch,
+								 endString.Get (),
+								 endString.Length ()) != 0)
+						{
+						endSearch = NULL;
+						}
 					
 					if (endSearch)
 						{
