@@ -8,32 +8,24 @@ project(dng
 
 set(CMAKE_CXX_STANDARD 11)
 
-find_library(JXL NAMES jxl REQUIRED)
-find_library(JXLThreads NAMES jxl_threads REQUIRED)
-find_library(JXLCms NAMES jxl_cms REQUIRED)
-find_path(JXL_INCLUDE_DIRS jxl/decode.h)
-
+# libjxl has no CMake package: cmake/FindJXL.cmake finds it, and makes targets
+# of it. The dng target links those by name, so the installed package carries
+# no path of the machine it was built on; whoever uses the package finds
+# libjxl again with the same module (Config.cmake.in).
+#
 # For static builds libjxl requires -DJXL_STATIC_DEFINE
 # This assumes that if BUILD_SHARED_LIBS is not set (making this library static)
-# then JXL was also built as a static library.
-if (NOT BUILD_SHARED_LIBS)
+# then JXL was also built as a static library, whose own dependencies
+# (Brotli, Highway, Little CMS) must then be linked as well.
+if (BUILD_SHARED_LIBS)
+    set(DNG_JXL_STATIC OFF)
+else()
     message("Using static libjxl")
-    # Find dependencies for static builds as libjxl doesn't provide CMake configs
-    # to find them automatically.
-    #
-    find_library(HWY_LIBRARY           NAMES hwy REQUIRED)
-    find_library(BROTLI_COMMON_LIBRARY NAMES brotlicommon brotlicommon-static REQUIRED)
-    find_library(BROTLI_DEC_LIBRARY    NAMES brotlidec brotlidec-static REQUIRED)
-    find_library(BROTLI_ENC_LIBRARY    NAMES brotlienc brotlienc-static REQUIRED)
-    find_library(LCMS2_LIBRARY         NAMES lcms2 REQUIRED)
-
-    set(JPEGXL_DEPENDENCIES
-        ${BROTLI_DEC_LIBRARY}
-        ${BROTLI_ENC_LIBRARY}
-        ${BROTLI_COMMON_LIBRARY}
-        ${LCMS2_LIBRARY}
-        ${HWY_LIBRARY})
+    set(DNG_JXL_STATIC ON)
 endif()
+set(JXL_STATIC ${DNG_JXL_STATIC})
+list(PREPEND CMAKE_MODULE_PATH "${CMAKE_CURRENT_SOURCE_DIR}/cmake")
+find_package(JXL REQUIRED)
 
 find_package(ZLIB REQUIRED)
 
@@ -51,11 +43,10 @@ message("XMP Files Library: ${XMP_FILES_LIB}")
 file(GLOB DNG_SOURCES src/*.cpp)
 
 add_library(dng ${DNG_SOURCES})
-target_include_directories(dng PRIVATE ${JXL_INCLUDE_DIRS} ${XMP_INCLUDE_DIR})
+target_include_directories(dng PRIVATE ${XMP_INCLUDE_DIR})
 target_link_libraries(dng PUBLIC
     ZLIB::ZLIB XMP::XMPFiles XMP::XMPCore
-    ${JXL} ${JXLThreads} ${JXLCms}
-    ${JPEGXL_DEPENDENCIES})
+    JXL::jxl JXL::jxl_threads JXL::jxl_cms)
 target_compile_definitions(dng PUBLIC "-DJXL_STATIC_DEFINE=1")
 
 set(DNG_DEFINITIONS
@@ -106,14 +97,14 @@ target_include_directories(dng PUBLIC
 
 # Install targets
 file(GLOB DNG_HEADERS src/*.h)
+include(GNUInstallDirs)
 install(TARGETS dng EXPORT DngTargets)
 install(FILES ${DNG_HEADERS} DESTINATION include/dng)
-install(EXPORT DngTargets FILE DNGTargets.cmake DESTINATION lib/cmake/DNG)
+install(EXPORT DngTargets FILE DNGTargets.cmake DESTINATION ${CMAKE_INSTALL_LIBDIR}/cmake/DNG)
 
 set(DNG_INSTALL_INCLUDE_DIR include/dng)
 
 include(CMakePackageConfigHelpers)
-include(GNUInstallDirs)
 # Configure the package
 configure_package_config_file(
     ${CMAKE_CURRENT_SOURCE_DIR}/Config.cmake.in
@@ -125,7 +116,7 @@ configure_package_config_file(
 # Generate version file
 write_basic_package_version_file(
     ${CMAKE_CURRENT_BINARY_DIR}/DNGConfigVersion.cmake
-    VERSION 1.0.0  # Replace with your actual version
+    VERSION ${PROJECT_VERSION}
     COMPATIBILITY SameMajorVersion
 )
 
@@ -133,6 +124,7 @@ write_basic_package_version_file(
 install(FILES
     ${CMAKE_CURRENT_BINARY_DIR}/DNGConfig.cmake
     ${CMAKE_CURRENT_BINARY_DIR}/DNGConfigVersion.cmake
+    ${CMAKE_CURRENT_SOURCE_DIR}/cmake/FindJXL.cmake
     DESTINATION ${CMAKE_INSTALL_LIBDIR}/cmake/DNG
 )
 

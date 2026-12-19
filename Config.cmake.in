@@ -2,7 +2,16 @@
 
 include(CMakeFindDependencyMacro)
 
-find_dependency(XMP REQUIRED CONFIG)
+# Everything the dng target links is found again here, where the package is
+# used: the exported targets name their dependencies and hold no paths.
+find_dependency(ZLIB)
+find_dependency(XMP CONFIG)
+
+# libjxl has no CMake package of its own: the module installed beside this file finds it.
+set(JXL_STATIC @DNG_JXL_STATIC@)
+list(PREPEND CMAKE_MODULE_PATH "${CMAKE_CURRENT_LIST_DIR}")
+find_dependency(JXL)
+list(POP_FRONT CMAKE_MODULE_PATH)
 
 set_and_check(DNG_INCLUDE_DIR "@PACKAGE_DNG_INSTALL_INCLUDE_DIR@")
 
