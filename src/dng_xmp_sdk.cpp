@@ -44,7 +44,7 @@
 
 #define XMP_INCLUDE_XMPFILES qDNGXMPFiles
 
-#define XMP_StaticBuild 1
+//#define XMP_StaticBuild 1
 
 #include "XMP.incl_cpp"
 
